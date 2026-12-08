@@ -14,7 +14,7 @@ from typing import Any
 from lxml.etree import Element, XPath, _Element, strip_tags  # noqa: F401
 from lxml.html import HtmlElement
 
-from . import _rustfilatura as _native
+from ._logging import native as _native
 from ._convert import (
     apply_sync,
     build_constants,

@@ -5,7 +5,13 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let out_dir = &args[1];
     let remove_comments = args[2] == "1";
-    for path in &args[3..] {
+    // paths as arguments, or "--list FILE" with one path per line (long lists on Windows)
+    let paths: Vec<String> = if args.get(3).map(String::as_str) == Some("--list") {
+        std::fs::read_to_string(&args[4]).unwrap().lines().map(|l| l.to_string()).collect()
+    } else {
+        args[3..].to_vec()
+    };
+    for path in &paths {
         let _scope = ArenaScope::new();
         let data = std::fs::read(path).unwrap();
         let s = match parse_html_document(&data, Some("UTF-8"), remove_comments, true, false) {

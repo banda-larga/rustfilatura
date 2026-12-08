@@ -7,7 +7,7 @@ from enum import Enum
 from typing import Any
 from urllib.robotparser import RobotFileParser
 
-from . import _rustfilatura as _native
+from ._logging import native as _native
 from ._net import rules_from_spec, rules_spec
 
 

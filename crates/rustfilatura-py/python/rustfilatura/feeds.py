@@ -10,7 +10,7 @@ from html import unescape  # noqa: F401
 from itertools import islice  # noqa: F401
 from time import sleep  # noqa: F401
 
-from . import _rustfilatura as _native
+from ._logging import native as _native
 from ._convert import build_constants
 from ._courlan import (  # noqa: F401
     check_url,

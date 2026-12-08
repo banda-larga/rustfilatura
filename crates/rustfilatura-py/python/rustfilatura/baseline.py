@@ -16,7 +16,7 @@ from typing import Any
 from lxml.etree import Element, SubElement, _Element  # noqa: F401
 from lxml.html import HtmlElement, fragment_fromstring  # noqa: F401
 
-from . import _rustfilatura as _native
+from ._logging import native as _native
 from ._convert import build_constants, flatten_doc, flatten_doc_objects, flatten_subtree, native_input, tree_from_native
 from .settings import BASIC_CLEAN_XPATH, DEDUPE_SCAN_CAP, MIN_DUPLICATE_LENGTH  # noqa: F401
 from .utils import HtmlInput, as_list, copy_clean_tree, load_html, remove_control_characters, trim  # noqa: F401

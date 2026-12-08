@@ -20,7 +20,7 @@ from typing import Any
 from urllib.parse import urljoin  # noqa: F401
 from urllib.request import Request  # noqa: F401
 
-from . import _rustfilatura as _native
+from ._logging import native as _native
 from ._convert import build_constants
 from ._net import config_dict
 from .courlan_store import UrlStore

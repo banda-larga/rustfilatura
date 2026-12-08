@@ -4,7 +4,7 @@
 from datetime import datetime
 from typing import Any
 
-from . import _rustfilatura as _native
+from ._logging import native as _native
 from ._convert import native_input
 
 

@@ -3,7 +3,7 @@
 
 from urllib.parse import SplitResult
 
-from . import _rustfilatura as _native
+from ._logging import native as _native
 
 
 def extract_domain(url: str, blacklist: set[str] | None = None, fast: bool = False) -> str | None:

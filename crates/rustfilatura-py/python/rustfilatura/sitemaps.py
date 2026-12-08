@@ -13,7 +13,7 @@ from urllib.parse import urlsplit  # noqa: F401
 
 from lxml import etree
 
-from . import _rustfilatura as _native
+from ._logging import native as _native
 from ._convert import build_constants
 from ._courlan import (  # noqa: F401
     clean_url,

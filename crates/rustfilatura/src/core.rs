@@ -276,12 +276,16 @@ pub fn bare_extraction(
     };
     let r = (|| -> Result<Option<(Document, Node, String, Node, String)>> {
         let tree = match load_html(input, Some(options.max_file_size as usize))? {
-            None => return Err(Error::value("empty HTML tree")),
+            None => {
+                crate::pylog!(ERROR, "core", "empty HTML tree: %s", url.as_deref());
+                return Err(Error::value("empty HTML tree"));
+            }
             Some(t) => t,
         };
         let mut tree = if let HtmlInput::Tree(_) = input { copy_clean_tree(tree)? } else { tree };
         if let Some(lang) = options.lang.as_deref().filter(|l| !l.is_empty()) {
             if (options.fast || !langid_flag()) && !check_html_lang(tree, lang, false) {
+                crate::pylog!(ERROR, "core", "wrong HTML meta language: %s", options.source.as_deref());
                 return Err(Error::value("wrong HTML meta language"));
             }
         }
@@ -293,13 +297,14 @@ pub fn bare_extraction(
                 options.fast,
                 &options.author_blacklist,
             )?;
-            let mut blacklisted = false;
+            let mut blacklisted: Option<String> = None;
             for u in [url.as_deref(), document.url.as_deref()].into_iter().flatten() {
-                if options.url_blacklist.iter().any(|b| b == u) {
-                    blacklisted = true;
+                if blacklisted.is_none() && options.url_blacklist.iter().any(|b| b == u) {
+                    blacklisted = Some(u.to_string());
                 }
             }
-            if blacklisted {
+            if let Some(b) = blacklisted {
+                crate::pylog!(WARNING, "core", "blacklisted URL: %s", b);
                 return Err(Error::value("blacklisted URL"));
             }
             if options.only_with_metadata
@@ -307,6 +312,7 @@ pub fn bare_extraction(
                     && document.title.as_deref().map_or(false, |s| !s.is_empty())
                     && document.url.as_deref().map_or(false, |s| !s.is_empty()))
             {
+                crate::pylog!(ERROR, "core", "no metadata: %s", options.source.as_deref());
                 return Err(Error::value("no metadata"));
             }
             document
@@ -345,7 +351,7 @@ pub fn bare_extraction(
         }
         if let Some(lang) = options.lang.as_deref().filter(|l| !l.is_empty()) {
             // sanity check on language (the detected language is kept in the metadata)
-            if crate::utils::language_filter(&temp_text, &temp_comments, lang, &mut document.language) {
+            if crate::utils::language_filter(&temp_text, &temp_comments, lang, &mut document.language, document.url.as_deref()) {
                 return Err(Error::value("wrong language"));
             }
         } else if options.with_metadata && langid_flag() {
@@ -359,6 +365,7 @@ pub fn bare_extraction(
         Ok(None) => return Ok(None),
         Err(e) => {
             if e.is_type_or_value_error() {
+                crate::pylog!(WARNING, "core", "discarding data: %s", options.source.as_deref());
                 return Ok(None);
             }
             return Err(e);

@@ -780,7 +780,10 @@ pub fn langid_flag() -> bool {
 
 /// language_classifier(temp_text, temp_comments): the language of the longer of the two
 pub fn language_classifier(temp_text: &str, temp_comments: &str) -> Option<String> {
-    let d = lang_detector()?;
+    let Some(d) = lang_detector() else {
+        crate::pylog!(WARNING, "utils", "Language detector not installed, skipping detection");
+        return None;
+    };
     if pystr::len(temp_text) > pystr::len(temp_comments) {
         (d.classify)(temp_text)
     } else {
@@ -794,7 +797,7 @@ pub fn detectable_languages() -> Option<std::collections::HashSet<String>> {
 }
 
 /// language_filter(temp_text, temp_comments, target_language, docmeta) -> is_not_target
-pub fn language_filter(temp_text: &str, temp_comments: &str, target_language: &str, language: &mut Option<String>) -> bool {
+pub fn language_filter(temp_text: &str, temp_comments: &str, target_language: &str, language: &mut Option<String>, url: Option<&str>) -> bool {
     let detected = language_classifier(temp_text, temp_comments);
     if detected.is_some() {
         *language = detected.clone();
@@ -802,10 +805,15 @@ pub fn language_filter(temp_text: &str, temp_comments: &str, target_language: &s
     if let Some(available) = detectable_languages() {
         if !available.contains(target_language) {
             // the detector can never return this language: no filtering
+            crate::pylog!(WARNING, "utils", "target language not available in the detector, skipping filter: %s", target_language);
             return false;
         }
     }
-    matches!(detected, Some(d) if d != target_language)
+    if matches!(&detected, Some(d) if d != target_language) {
+        crate::pylog!(WARNING, "utils", "wrong language: %s %s", language.as_deref(), url);
+        return true;
+    }
+    false
 }
 
 /// textfilter(element)

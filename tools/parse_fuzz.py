@@ -45,7 +45,10 @@ def main():
                 with open(path, 'wb') as f:
                     f.write(doc)
                 docs.append((path, doc))
-            subprocess.run([binary, out, '1' if remove_comments else '0'] + [p for p, _ in docs], check=True)
+            listfile = os.path.join(tmp, 'paths.txt')
+            with open(listfile, 'w') as f:
+                f.write('\n'.join(p for p, _ in docs))
+            subprocess.run([binary, out, '1' if remove_comments else '0', '--list', listfile], check=True)
             for path, doc in docs:
                 with open(os.path.join(out, os.path.basename(path) + '.xml'), encoding='utf-8') as f:
                     got = f.read()

@@ -1,5 +1,6 @@
 //! rustfilatura: a 1:1 port of trafilatura 2.4.0 (Python) to Rust.
 pub mod errors;
+pub mod log;
 pub mod dom;
 pub mod xmlalloc;
 pub mod pystr;

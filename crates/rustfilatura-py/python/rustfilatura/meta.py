@@ -4,7 +4,7 @@ Meta-functions to be applied module-wide.
 
 import gc
 
-from . import _rustfilatura as _native
+from ._logging import native as _native
 from .deduplication import LRU_TEST, _vector_to_add, is_similar_domain
 from .downloads import _load_cookie_file
 from .readability_lxml import _attribute_weight

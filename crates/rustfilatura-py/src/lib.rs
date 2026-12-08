@@ -853,6 +853,9 @@ fn extract_many(
     let prune = prune_of(prune_xpath);
     let workers = if workers == 0 { std::thread::available_parallelism().map(|x| x.get()).unwrap_or(1) } else { workers }.min(n.max(1));
     let results: Vec<Mutex<Option<rustfilatura::errors::Result<Option<String>>>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    // log records of each document, kept in input order
+    let threshold = rustfilatura::log::threshold();
+    let logs: Vec<Mutex<Vec<rustfilatura::log::Record>>> = (0..n).map(|_| Mutex::new(Vec::new())).collect();
     let next = AtomicUsize::new(0);
     py.allow_threads(|| {
         std::thread::scope(|scope| {
@@ -864,16 +867,20 @@ fn extract_many(
                     }
                     let url = urls.as_ref().and_then(|u| u.get(i).cloned().flatten());
                     let rid = record_ids.as_ref().and_then(|u| u.get(i).cloned().flatten());
-                    let r = {
+                    let (r, records) = rustfilatura::log::on_worker(threshold, || {
                         let _scope = ArenaScope::new();
                         let options = spec.build();
                         with_input(&owned[i], |inp| rustfilatura::core::extract(inp, url.as_deref(), rid.as_deref(), &options, prune.as_ref()))
-                    };
+                    });
                     *results[i].lock().unwrap() = Some(r);
+                    *logs[i].lock().unwrap() = records;
                 });
             }
         });
     });
+    for l in logs {
+        rustfilatura::log::extend(l.into_inner().unwrap());
+    }
     let out = PyList::empty(py);
     for r in results {
         match r.into_inner().unwrap() {
@@ -998,6 +1005,33 @@ fn fix_relative_urls(py: Python<'_>, baseurl: &str, url: &str) -> PyResult<Strin
     rustfilatura::courlan::fix_relative_urls(baseurl, url).map_err(|e| to_py_err(py, e))
 }
 
+/// Start recording the native log records of this thread at `threshold` and above
+#[pyfunction]
+fn log_start(threshold: u8) {
+    rustfilatura::log::start(threshold);
+}
+
+/// The records made since log_start: [(module, level, msg, args)]
+#[pyfunction]
+fn log_take(py: Python<'_>) -> PyResult<Vec<(&'static str, u8, &'static str, Py<PyTuple>)>> {
+    use rustfilatura::log::Arg;
+    let mut out = Vec::new();
+    for r in rustfilatura::log::take() {
+        let mut args: Vec<PyObject> = Vec::with_capacity(r.args.len());
+        for a in r.args {
+            args.push(match a {
+                Arg::Str(s) => str_to_py(py, &s)?.unbind(),
+                Arg::Int(i) => i.into_pyobject(py)?.into_any().unbind(),
+                Arg::Float(f) => f.into_pyobject(py)?.into_any().unbind(),
+                Arg::Bool(b) => b.into_pyobject(py)?.to_owned().into_any().unbind(),
+                Arg::None => py.None(),
+            });
+        }
+        out.push((r.module, r.level, r.msg, PyTuple::new(py, args)?.unbind()));
+    }
+    Ok(out)
+}
+
 /// set_language_detector(classify, languages): the language detector the native pipeline uses
 /// (py3langid when installed); classify(None) removes it
 #[pyfunction]
@@ -1019,6 +1053,8 @@ fn set_language_detector(classify: Option<Py<PyAny>>, languages: Option<Vec<Stri
 fn _rustfilatura(m: &Bound<'_, PyModule>) -> PyResult<()> {
     internals::register(m)?;
     m.add_function(wrap_pyfunction!(set_language_detector, m)?)?;
+    m.add_function(wrap_pyfunction!(log_start, m)?)?;
+    m.add_function(wrap_pyfunction!(log_take, m)?)?;
     m.add_class::<PyLruCache>()?;
     m.add("LRU_TEST", PyLruCache { inner: rustfilatura::dedup::LRU_TEST.clone() })?;
     m.add_function(wrap_pyfunction!(bare_extraction, m)?)?;

@@ -16,7 +16,7 @@ from urllib.parse import urljoin  # noqa: F401
 from lxml.etree import XPath
 from lxml.html import HtmlElement, tostring  # noqa: F401
 
-from . import _rustfilatura as _native
+from ._logging import native as _native
 from ._convert import build_constants, flatten_doc, flatten_subtree, native_input, to_document
 from ._courlan import (  # noqa: F401
     extract_domain,
