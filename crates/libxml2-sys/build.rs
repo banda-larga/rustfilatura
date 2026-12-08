@@ -21,6 +21,10 @@ fn main() {
         println!("cargo:rerun-if-changed=libxml2/{}", s);
     }
     build.compile("xml2");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // BCryptGenRandom (dict.c)
+        println!("cargo:rustc-link-lib=bcrypt");
+    }
     println!("cargo:include={}", dir.join("include").display());
     println!("cargo:rerun-if-changed=build.rs");
 }
