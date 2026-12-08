@@ -125,7 +125,7 @@ jobs:
           python tools/parse_fuzz.py target/release/examples/parsedump_raw.exe 3000 1 --expect ref-out/fuzz.json
       - name: Compare the Python API with trafilatura (reference results)
         run: |
-          git clone --depth 1 --branch v2.4.0 https://github.com/adbar/trafilatura "$RUNNER_TEMP/trafilatura"
+          git -c core.autocrlf=false clone --depth 1 --branch v2.4.0 https://github.com/adbar/trafilatura "$RUNNER_TEMP/trafilatura"
           cd "$RUNNER_TEMP/trafilatura"
           ls tests/cache/*.html tests/eval/*.html | LC_ALL=C sort | head -300 > pages.txt
           python -W ignore "$GITHUB_WORKSPACE/tools/pyapi_test.py" pages.txt --expect "$GITHUB_WORKSPACE/ref-out/api.json"
