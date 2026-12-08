@@ -352,3 +352,7 @@ Test corpora: `ref/trafilatura/tests/cache` (117 html), `ref/trafilatura/tests/e
   downloads, feeds, sitemaps, spider, courlan.extract_links.
 - Verified: `tools/logging_test.py corpus 1047 INFO` 11,517 calls 0 diffs; edge-case inputs 85/85;
   `tools/logging_net_test.py` 16/16. Not ported: DEBUG records.
+- Windows: lxml 6.2.1 Windows wheels bundle libxml2 2.11.9 (Linux/macOS: 2.14.6), so lxml/trafilatura parse
+  differently there (fuzz: 5,763/6,000 trees differ). CI job `reference-outputs` saves lxml's trees and
+  trafilatura's API results on Linux (`parse_fuzz.py --save`, `pyapi_test.py --save`); the Windows job compares
+  with them (`--expect`).

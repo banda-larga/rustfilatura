@@ -1,19 +1,29 @@
-"""Compare the public Python API of trafilatura and rustfilatura on corpus files."""
-import sys, warnings, logging
+"""Compare the public Python API of trafilatura and rustfilatura on corpus files.
+
+usage: python tools/pyapi_test.py pages.txt [limit] [--save FILE | --expect FILE]
+
+--save FILE   run trafilatura only and save its results (on the reference setup: lxml with libxml2 2.14.6)
+--expect FILE run rustfilatura only and compare with saved results (platforms whose lxml bundles another
+              libxml2, e.g. Windows wheels with 2.11.9, where trafilatura itself parses differently)
+"""
+import json, os, sys, warnings, logging
 warnings.simplefilter("ignore")
 logging.disable(logging.CRITICAL)
-import trafilatura, rustfilatura
 from lxml import etree
 
-paths = open(sys.argv[1]).read().splitlines()[: int(sys.argv[2]) if len(sys.argv) > 2 else None]
-fails = {}
+args = sys.argv[1:]
+mode, ref_file = None, None
+for flag in ("--save", "--expect"):
+    if flag in args:
+        i = args.index(flag)
+        mode, ref_file = flag[2:], args[i + 1]
+        del args[i:i + 2]
+paths = open(args[0]).read().splitlines()[: int(args[1]) if len(args) > 1 else None]
 
-def same(name, a, b, path):
-    if a != b:
-        fails.setdefault(name, []).append(path)
 
 def tostr(el):
     return None if el is None else etree.tostring(el, encoding="unicode")
+
 
 def doc_fields(d):
     if d is None:
@@ -24,30 +34,50 @@ def doc_fields(d):
         out[k] = tostr(v) if k in ("body", "commentsbody") else v
     return out
 
-for p in paths:
-    data = open(p, "rb").read()
+
+def results(pkg, data):
+    "Results of the API calls on one page, by call name."
+    out = {}
     for kw in ({}, {"output_format": "xml", "with_metadata": True}, {"output_format": "markdown", "include_links": True, "include_images": True},
                {"output_format": "json", "with_metadata": True}, {"fast": True}, {"favor_recall": True}, {"favor_precision": True, "include_comments": False}):
-        a = trafilatura.extract(data, **kw); b = rustfilatura.extract(data, **kw)
-        same("extract%s" % sorted(kw), a, b, p)
-    a = trafilatura.bare_extraction(data, with_metadata=True); b = rustfilatura.bare_extraction(data, with_metadata=True)
-    same("bare_extraction", doc_fields(a), doc_fields(b), p)
-    tree = trafilatura.load_html(data); tree2 = rustfilatura.load_html(data)
-    same("load_html", tostr(tree), tostr(tree2), p)
+        out["extract%s" % sorted(kw)] = pkg.extract(data, **kw)
+    out["bare_extraction"] = doc_fields(pkg.bare_extraction(data, with_metadata=True))
+    tree = pkg.load_html(data)
+    out["load_html"] = tostr(tree)
     if tree is not None:
-        a = trafilatura.extract(tree, output_format="xml"); b = rustfilatura.extract(tree2, output_format="xml")
-        same("extract(tree)", a, b, p)
-        same("extract_metadata", doc_fields(trafilatura.extract_metadata(tree)), doc_fields(rustfilatura.extract_metadata(tree2)), p)
+        out["extract(tree)"] = pkg.extract(tree, output_format="xml")
+        out["extract_metadata"] = doc_fields(pkg.extract_metadata(tree))
     try:
-        a = trafilatura.baseline(data); a = (tostr(a[0]), a[1], a[2])
+        b = pkg.baseline(data)
+        out["baseline"] = (tostr(b[0]), b[1], b[2])
     except Exception as e:
-        a = repr(e)
-    try:
-        b = rustfilatura.baseline(data); b = (tostr(b[0]), b[1], b[2])
-    except Exception as e:
-        b = repr(e)
-    same("baseline", a, b, p)
-    same("html2txt", trafilatura.html2txt(data), rustfilatura.html2txt(data), p)
+        out["baseline"] = repr(e)
+    out["html2txt"] = pkg.html2txt(data)
+    # as saved: tuples read back as lists
+    return json.loads(json.dumps(out))
+
+
+fails = {}
+saved = {}
+expected = json.load(open(ref_file, encoding="utf-8")) if mode == "expect" else None
+if mode != "expect":
+    import trafilatura
+if mode != "save":
+    import rustfilatura
+for p in paths:
+    data = open(p, "rb").read()
+    key = os.path.basename(p)
+    if mode == "save":
+        saved[key] = results(trafilatura, data)
+        continue
+    a = expected[key] if mode == "expect" else results(trafilatura, data)
+    b = results(rustfilatura, data)
+    for name in sorted(set(a) | set(b)):
+        if a.get(name) != b.get(name):
+            fails.setdefault(name, []).append(p)
+if mode == "save":
+    with open(ref_file, "w", encoding="utf-8") as f:
+        json.dump(saved, f)
 print(len(paths), "files")
 for k, v in fails.items():
     print("FAIL", k, len(v), v[:3])

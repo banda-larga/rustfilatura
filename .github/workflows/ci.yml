@@ -68,9 +68,37 @@ jobs:
           ls /tmp/trafilatura/tests/cache/*.html /tmp/trafilatura/tests/eval/*.html | head -150 > /tmp/pages.txt
           python -W ignore tools/langid_test.py /tmp/pages.txt
 
+  reference-outputs:
+    # trafilatura's and lxml's results on the reference setup (lxml 6.2.1 with libxml2 2.14.6), for platforms
+    # whose lxml wheels bundle another libxml2 (Windows: 2.11.9), where trafilatura itself parses differently
+    name: reference outputs (trafilatura on Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install trafilatura
+        run: |
+          python -m pip install --upgrade pip
+          pip install "trafilatura==2.4.0" "lxml==6.2.1"
+      - name: Save lxml's trees and trafilatura's results
+        run: |
+          mkdir ref-out
+          python tools/parse_fuzz.py none 3000 1 --save ref-out/fuzz.json
+          git clone --depth 1 --branch v2.4.0 https://github.com/adbar/trafilatura /tmp/trafilatura
+          cd /tmp/trafilatura
+          ls tests/cache/*.html tests/eval/*.html | LC_ALL=C sort | head -300 > pages.txt
+          python -W ignore "$GITHUB_WORKSPACE/tools/pyapi_test.py" pages.txt --save "$GITHUB_WORKSPACE/ref-out/api.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reference-outputs
+          path: ref-out
+
   parity-windows:
     name: parity with trafilatura (windows-latest)
     runs-on: windows-latest
+    needs: reference-outputs
     defaults:
       run:
         shell: bash
@@ -87,15 +115,20 @@ jobs:
           pip install -v .
       - name: Rust unit tests
         run: cargo test --release -p rustfilatura --lib
-      - name: Fuzz the HTML parser against lxml
+      - uses: actions/download-artifact@v4
+        with:
+          name: reference-outputs
+          path: ref-out
+      - name: Fuzz the HTML parser against lxml (reference trees)
         run: |
           cargo build --release -p rustfilatura --example parsedump_raw
-          python tools/parse_fuzz.py target/release/examples/parsedump_raw.exe 3000 1
-      - name: Compare the Python API with trafilatura on its test pages
+          python tools/parse_fuzz.py target/release/examples/parsedump_raw.exe 3000 1 --expect ref-out/fuzz.json
+      - name: Compare the Python API with trafilatura (reference results)
         run: |
           git clone --depth 1 --branch v2.4.0 https://github.com/adbar/trafilatura "$RUNNER_TEMP/trafilatura"
-          ls "$RUNNER_TEMP"/trafilatura/tests/cache/*.html "$RUNNER_TEMP"/trafilatura/tests/eval/*.html | head -300 > "$RUNNER_TEMP/pages.txt"
-          python -W ignore tools/pyapi_test.py "$RUNNER_TEMP/pages.txt"
+          cd "$RUNNER_TEMP/trafilatura"
+          ls tests/cache/*.html tests/eval/*.html | LC_ALL=C sort | head -300 > pages.txt
+          python -W ignore "$GITHUB_WORKSPACE/tools/pyapi_test.py" pages.txt --expect "$GITHUB_WORKSPACE/ref-out/api.json"
       - name: Compare module internals with trafilatura, courlan and htmldate
         run: |
           ls "$RUNNER_TEMP"/trafilatura/tests/cache/*.html | head -80 > "$RUNNER_TEMP/internals_pages.txt"
