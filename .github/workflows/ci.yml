@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  parity:
+    # rustfilatura reproduces trafilatura 2.4.0 as run on CPython 3.12 with lxml 6.2.1 (libxml2 2.14.6)
+    name: parity with trafilatura (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and install
+        run: |
+          python -m pip install --upgrade pip
+          pip install "trafilatura==2.4.0" "lxml==6.2.1" maturin
+          pip install -v .
+      - name: Rust unit tests
+        run: cargo test --release -p rustfilatura --lib
+      - name: Compare the Python API with trafilatura on its test pages
+        run: |
+          git clone --depth 1 --branch v2.4.0 https://github.com/adbar/trafilatura /tmp/trafilatura
+          ls /tmp/trafilatura/tests/cache/*.html /tmp/trafilatura/tests/eval/*.html | head -300 > /tmp/pages.txt
+          python -W ignore tools/pyapi_test.py /tmp/pages.txt

@@ -1,0 +1,33 @@
+[package]
+name = "rustfilatura"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "rustfilatura"
+path = "src/lib.rs"
+
+[features]
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
+
+[dependencies]
+libxml2-sys = { path = "../libxml2-sys" }
+libc = "0.2"
+fancy-regex = "0.21"
+regex = "1"
+unicode-normalization = "0.1"
+unicode-general-category = "1"
+blake2 = "0.10"
+memchr = "2"
+rustc-hash = "2"
+indexmap = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+flate2 = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "0.26"
+mimalloc = { version = "0.1", default-features = false, optional = true }
+libmimalloc-sys = { version = "0.1", default-features = false, optional = true }
+
+[dev-dependencies]

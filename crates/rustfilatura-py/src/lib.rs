@@ -1,0 +1,738 @@
+//! Native core of the `rustfilatura` Python package. The pure-Python layer
+//! (python/rustfilatura) mirrors trafilatura's modules and signatures and calls
+//! these functions with resolved options; heavy work runs without the GIL.
+
+use pyo3::exceptions::*;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use rustfilatura::dedup::LruCache;
+use rustfilatura::dom::{ArenaScope, FlatKind, FlatNode, Method, Node};
+use rustfilatura::errors::{Error, ErrorKind};
+use rustfilatura::settings::{DateParams, Dedup, Document, Extractor, Focus};
+use rustfilatura::utils::HtmlInput;
+
+mod net;
+
+// --- errors --------------------------------------------------------------------------------------
+
+fn to_py_err(py: Python<'_>, e: Error) -> PyErr {
+    let msg = e.msg.clone();
+    let lxml = |name: &str| -> Option<PyErr> {
+        let m = py.import("lxml.etree").ok()?;
+        let cls = m.getattr(name).ok()?;
+        Some(PyErr::from_value(cls.call1((msg.clone(),)).ok()?))
+    };
+    match e.kind {
+        ErrorKind::Value | ErrorKind::JsonDecode => PyValueError::new_err(msg),
+        ErrorKind::Type => PyTypeError::new_err(msg),
+        ErrorKind::Key => PyKeyError::new_err(msg),
+        ErrorKind::Index => PyIndexError::new_err(msg),
+        ErrorKind::Assertion => PyAssertionError::new_err(msg),
+        ErrorKind::Overflow => PyOverflowError::new_err(msg),
+        ErrorKind::OS => PyOSError::new_err(msg),
+        ErrorKind::FileNotFound => PyFileNotFoundError::new_err(msg),
+        ErrorKind::Lookup => PyLookupError::new_err(msg),
+        ErrorKind::Attribute => PyAttributeError::new_err(msg),
+        ErrorKind::XPath => lxml("XPathEvalError").unwrap_or_else(|| PyValueError::new_err(msg)),
+        ErrorKind::Parser => lxml("ParserError").unwrap_or_else(|| PyValueError::new_err(msg)),
+        ErrorKind::Regex => match py.import("re").and_then(|m| m.getattr("error")) {
+            Ok(cls) => match cls.call1((msg.clone(),)) {
+                Ok(v) => PyErr::from_value(v),
+                Err(err) => err,
+            },
+            Err(_) => PyValueError::new_err(msg),
+        },
+        ErrorKind::Runtime => PyRuntimeError::new_err(msg),
+    }
+}
+
+// --- strings (lone surrogates are mapped to private-use characters in Rust) ------------------------
+
+fn py_to_string(obj: &Bound<'_, PyAny>) -> PyResult<String> {
+    let s = obj.downcast::<PyString>()?;
+    // ASCII str: the compact data is UTF-8 already (no cache is created)
+    if let Some((ptr, len)) = ascii_str_buffer(s) {
+        // SAFETY: buffer of a live, immutable ASCII str
+        return Ok(unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len)) }.to_string());
+    }
+    // otherwise encode to a temporary bytes object: PyUnicode_AsUTF8AndSize (to_str/to_cow)
+    // would keep a UTF-8 copy attached to the str for its whole lifetime
+    match s.encode_utf8() {
+        Ok(b) => Ok(unsafe { std::str::from_utf8_unchecked(b.as_bytes()) }.to_string()),
+        Err(_) => {
+            // contains lone surrogates: decode the surrogatepass encoding by hand
+            let b = s.call_method1("encode", ("utf-8", "surrogatepass"))?;
+            let bytes: &[u8] = b.downcast::<PyBytes>()?.as_bytes();
+            let mut out = String::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == 0xED && i + 2 < bytes.len() && (0xA0..=0xBF).contains(&bytes[i + 1]) {
+                    let cp = 0xD000 | ((bytes[i + 1] as u32 & 0x3F) << 6) | (bytes[i + 2] as u32 & 0x3F);
+                    out.push(rustfilatura::json::surrogate_char(cp));
+                    i += 3;
+                    continue;
+                }
+                let len = match bytes[i] {
+                    b if b < 0x80 => 1,
+                    b if b >= 0xF0 => 4,
+                    b if b >= 0xE0 => 3,
+                    _ => 2,
+                };
+                out.push_str(std::str::from_utf8(&bytes[i..i + len]).unwrap_or("\u{FFFD}"));
+                i += len;
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn opt_string(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<String>> {
+    match obj {
+        None => Ok(None),
+        Some(o) if o.is_none() => Ok(None),
+        Some(o) => Ok(Some(py_to_string(o)?)),
+    }
+}
+
+/// Rust string to Python, restoring lone surrogates
+fn str_to_py<'py>(py: Python<'py>, s: &str) -> PyResult<Bound<'py, PyAny>> {
+    if !s.chars().any(rustfilatura::json::is_surrogate_char) {
+        return Ok(PyString::new(py, s).into_any());
+    }
+    let mut wtf8: Vec<u8> = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        if rustfilatura::json::is_surrogate_char(c) {
+            let cp = rustfilatura::json::surrogate_value(c);
+            wtf8.push(0xED);
+            wtf8.push(0x80 | ((cp >> 6) & 0x3F) as u8);
+            wtf8.push(0x80 | (cp & 0x3F) as u8);
+        } else {
+            let mut buf = [0u8; 4];
+            wtf8.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+    PyBytes::new(py, &wtf8).call_method1("decode", ("utf-8", "surrogatepass"))
+}
+
+fn opt_str_to_py(py: Python<'_>, s: &Option<String>) -> PyResult<PyObject> {
+    Ok(match s {
+        None => py.None(),
+        Some(v) => str_to_py(py, v)?.unbind(),
+    })
+}
+
+// --- inputs ----------------------------------------------------------------------------------------
+
+/// GIL-free view of the accepted inputs. Bytes and ASCII str are read in place (no copy):
+/// the object is kept alive by a strong reference and both are immutable. Other str values
+/// are converted to UTF-8, eagerly or (batch API) just before processing.
+enum OwnedInput {
+    Borrowed { _owner: Py<PyAny>, ptr: *const u8, len: usize, is_str: bool },
+    LazyStr(Py<PyString>),
+    Str(String),
+    Tree(Vec<FlatNode>),
+}
+
+// SAFETY: `ptr` points into the buffer of `_owner`, an immutable bytes/str object kept alive
+// by the strong reference; it is only read.
+unsafe impl Send for OwnedInput {}
+unsafe impl Sync for OwnedInput {}
+
+/// UTF-8 buffer of an ASCII str, without copying (PyUnicode_AsUTF8AndSize returns the
+/// compact ASCII data itself)
+fn ascii_str_buffer(s: &Bound<'_, PyString>) -> Option<(*const u8, usize)> {
+    if !s.call_method0("isascii").ok()?.is_truthy().ok()? {
+        return None;
+    }
+    let mut size: pyo3::ffi::Py_ssize_t = 0;
+    let p = unsafe { pyo3::ffi::PyUnicode_AsUTF8AndSize(s.as_ptr(), &mut size) };
+    if p.is_null() {
+        unsafe { pyo3::ffi::PyErr_Clear() };
+        return None;
+    }
+    Some((p as *const u8, size as usize))
+}
+
+fn convert_input(obj: &Bound<'_, PyAny>) -> PyResult<OwnedInput> {
+    convert_input_mode(obj, false)
+}
+
+/// `lazy`: non-ASCII str are converted when processed instead of now
+fn convert_input_mode(obj: &Bound<'_, PyAny>, lazy: bool) -> PyResult<OwnedInput> {
+    if let Ok(s) = obj.downcast::<PyString>() {
+        if let Some((ptr, len)) = ascii_str_buffer(s) {
+            return Ok(OwnedInput::Borrowed { _owner: obj.clone().unbind(), ptr, len, is_str: true });
+        }
+        if lazy {
+            return Ok(OwnedInput::LazyStr(s.clone().unbind()));
+        }
+        return Ok(OwnedInput::Str(py_to_string(obj)?));
+    }
+    if let Ok(b) = obj.downcast::<PyBytes>() {
+        let data = b.as_bytes();
+        return Ok(OwnedInput::Borrowed { _owner: obj.clone().unbind(), ptr: data.as_ptr(), len: data.len(), is_str: false });
+    }
+    if let Ok(t) = obj.downcast::<PyTuple>() {
+        if t.len() == 2 && t.get_item(0)?.extract::<String>().ok().as_deref() == Some("__tree__") {
+            let list = t.get_item(1)?;
+            let list = list.downcast::<PyList>()?;
+            let mut nodes = Vec::with_capacity(list.len());
+            for item in list.iter() {
+                let tup = item.downcast::<PyTuple>()?;
+                let kind = match tup.get_item(0)?.extract::<u8>()? {
+                    0 => FlatKind::Element,
+                    1 => FlatKind::Text,
+                    2 => FlatKind::Comment,
+                    3 => FlatKind::Pi,
+                    _ => FlatKind::Entity,
+                };
+                let parent: isize = tup.get_item(1)?.extract()?;
+                let name = opt_string(Some(&tup.get_item(2)?))?.unwrap_or_default();
+                let mut attrs = Vec::new();
+                let a = tup.get_item(3)?;
+                if !a.is_none() {
+                    for kv in a.downcast::<PyList>()?.iter() {
+                        let kv = kv.downcast::<PyTuple>()?;
+                        attrs.push((py_to_string(&kv.get_item(0)?)?, py_to_string(&kv.get_item(1)?)?));
+                    }
+                }
+                let content = opt_string(Some(&tup.get_item(4)?))?;
+                nodes.push(FlatNode { kind, parent, name, attrs, content });
+            }
+            return Ok(OwnedInput::Tree(nodes));
+        }
+    }
+    Err(PyTypeError::new_err(format!("incompatible input type: {}", obj.get_type().name()?)))
+}
+
+/// Run `f` with the input loaded into the current arena
+fn with_input<T>(input: &OwnedInput, f: impl FnOnce(HtmlInput) -> rustfilatura::errors::Result<T>) -> rustfilatura::errors::Result<T> {
+    match input {
+        OwnedInput::Borrowed { ptr, len, is_str, .. } => {
+            // SAFETY: see OwnedInput
+            let data = unsafe { std::slice::from_raw_parts(*ptr, *len) };
+            if *is_str {
+                // ASCII, hence UTF-8
+                f(HtmlInput::Str(unsafe { std::str::from_utf8_unchecked(data) }))
+            } else {
+                f(HtmlInput::Bytes(data))
+            }
+        }
+        OwnedInput::LazyStr(obj) => {
+            let s = Python::with_gil(|py| py_to_string(obj.bind(py).as_any()))
+                .map_err(|e| Error::new(ErrorKind::Value, e.to_string()))?;
+            f(HtmlInput::Str(&s))
+        }
+        OwnedInput::Str(s) => f(HtmlInput::Str(s)),
+        OwnedInput::Tree(nodes) => {
+            let root = rustfilatura::dom::build_html_tree(nodes)?;
+            f(HtmlInput::Tree(root))
+        }
+    }
+}
+
+// --- options ----------------------------------------------------------------------------------------
+
+#[pyclass(name = "LRUCache", module = "rustfilatura._rustfilatura")]
+#[derive(Clone)]
+struct PyLruCache {
+    inner: Arc<LruCache>,
+}
+
+#[pymethods]
+impl PyLruCache {
+    #[new]
+    #[pyo3(signature = (maxsize = 128))]
+    fn new(py: Python<'_>, maxsize: usize) -> PyResult<Self> {
+        Ok(PyLruCache { inner: Arc::new(LruCache::new(maxsize).map_err(|e| to_py_err(py, e))?) })
+    }
+    fn get(&self, key: &str) -> i64 {
+        self.inner.get(key)
+    }
+    fn put(&self, key: &str, value: i64) {
+        self.inner.put(key, value)
+    }
+    fn clear(&self) {
+        self.inner.clear()
+    }
+    fn __len__(&self) -> usize {
+        self.inner.len()
+    }
+    fn items(&self) -> Vec<(String, i64)> {
+        self.inner.items()
+    }
+}
+
+/// Send-able description of an Extractor (built per thread)
+#[derive(Clone)]
+struct OptsSpec {
+    format: String,
+    fast: bool,
+    focus: Focus,
+    comments: bool,
+    formatting: bool,
+    links: bool,
+    images: bool,
+    tables: bool,
+    dedup: Dedup,
+    lang: Option<String>,
+    sizes: [i64; 7],
+    max_tree_size: Option<i64>,
+    source: Option<String>,
+    url: Option<String>,
+    with_metadata: bool,
+    only_with_metadata: bool,
+    tei_validation: bool,
+    date_params: DateParams,
+    author_blacklist: Vec<String>,
+    url_blacklist: Vec<String>,
+}
+
+fn get<'py>(d: &Bound<'py, PyDict>, k: &str) -> PyResult<Bound<'py, PyAny>> {
+    d.get_item(k)?.ok_or_else(|| PyKeyError::new_err(k.to_string()))
+}
+
+fn date_params_from(obj: &Bound<'_, PyAny>) -> PyResult<DateParams> {
+    let d = obj.downcast::<PyDict>()?;
+    let mut p = rustfilatura::settings::set_date_params(true);
+    for (k, v) in d.iter() {
+        let key: String = k.extract()?;
+        match key.as_str() {
+            "original_date" => p.original_date = v.is_truthy()?,
+            "extensive_search" => p.extensive_search = v.is_truthy()?,
+            "max_date" => p.max_date = opt_string(Some(&v))?,
+            "min_date" => p.min_date = opt_string(Some(&v))?,
+            "outputformat" => p.outputformat = py_to_string(&v)?,
+            "url" => p.url = opt_string(Some(&v))?,
+            "deferred_url_extractor" => p.deferred_url_extractor = v.is_truthy()?,
+            "verbose" => p.verbose = v.is_truthy()?,
+            other => return Err(PyTypeError::new_err(format!("find_date() got an unexpected keyword argument '{}'", other))),
+        }
+    }
+    Ok(p)
+}
+
+fn strings_of(obj: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
+    let mut v = Vec::new();
+    if obj.is_none() {
+        return Ok(v);
+    }
+    for item in obj.try_iter()? {
+        v.push(py_to_string(&item?)?);
+    }
+    Ok(v)
+}
+
+fn opts_from(d: &Bound<'_, PyDict>) -> PyResult<OptsSpec> {
+    let dedup_obj = get(d, "dedup")?;
+    let dedup = if let Ok(c) = dedup_obj.extract::<PyLruCache>() {
+        Dedup::Cache(c.inner)
+    } else if dedup_obj.is_truthy()? {
+        Dedup::Global
+    } else {
+        Dedup::Off
+    };
+    let focus = match get(d, "focus")?.extract::<String>()?.as_str() {
+        "precision" => Focus::Precision,
+        "recall" => Focus::Recall,
+        _ => Focus::Balanced,
+    };
+    let int = |k: &str| -> PyResult<i64> { get(d, k)?.extract::<i64>() };
+    let max_tree = get(d, "max_tree_size")?;
+    Ok(OptsSpec {
+        format: get(d, "format")?.extract()?,
+        fast: get(d, "fast")?.is_truthy()?,
+        focus,
+        comments: get(d, "comments")?.is_truthy()?,
+        formatting: get(d, "formatting")?.is_truthy()?,
+        links: get(d, "links")?.is_truthy()?,
+        images: get(d, "images")?.is_truthy()?,
+        tables: get(d, "tables")?.is_truthy()?,
+        dedup,
+        lang: opt_string(Some(&get(d, "lang")?))?,
+        sizes: [
+            int("min_extracted_size")?,
+            int("min_output_size")?,
+            int("min_output_comm_size")?,
+            int("min_duplcheck_size")?,
+            int("max_repetitions")?,
+            int("max_file_size")?,
+            int("min_file_size")?,
+        ],
+        max_tree_size: if max_tree.is_none() { None } else { Some(max_tree.extract()?) },
+        source: opt_string(Some(&get(d, "source")?))?,
+        url: opt_string(Some(&get(d, "url")?))?,
+        with_metadata: get(d, "with_metadata")?.is_truthy()?,
+        only_with_metadata: get(d, "only_with_metadata")?.is_truthy()?,
+        tei_validation: get(d, "tei_validation")?.is_truthy()?,
+        date_params: date_params_from(&get(d, "date_params")?)?,
+        author_blacklist: strings_of(&get(d, "author_blacklist")?)?,
+        url_blacklist: strings_of(&get(d, "url_blacklist")?)?,
+    })
+}
+
+impl OptsSpec {
+    fn build(&self) -> Extractor {
+        Extractor {
+            config: rustfilatura::settings::DEFAULT_CONFIG.clone(),
+            format: self.format.clone(),
+            fast: self.fast,
+            focus: self.focus,
+            comments: self.comments,
+            formatting: self.formatting,
+            links: self.links,
+            images: self.images,
+            tables: self.tables,
+            dedup: self.dedup.clone(),
+            dedup_seen: None,
+            lang: self.lang.clone(),
+            min_extracted_size: self.sizes[0],
+            min_output_size: self.sizes[1],
+            min_output_comm_size: self.sizes[2],
+            min_duplcheck_size: self.sizes[3],
+            max_repetitions: self.sizes[4],
+            max_file_size: self.sizes[5],
+            min_file_size: self.sizes[6],
+            max_tree_size: self.max_tree_size,
+            source: self.source.clone(),
+            url: self.url.clone(),
+            with_metadata: self.with_metadata,
+            only_with_metadata: self.only_with_metadata,
+            tei_validation: self.tei_validation,
+            date_params: self.date_params.clone(),
+            author_blacklist: self.author_blacklist.clone(),
+            url_blacklist: self.url_blacklist.clone(),
+        }
+    }
+}
+
+// --- documents -----------------------------------------------------------------------------------------
+
+/// GIL-free snapshot of a Document (trees serialized as XML)
+struct DocOut {
+    fields: Vec<(&'static str, Option<String>)>,
+    categories: Option<Vec<String>>,
+    tags: Option<Vec<String>>,
+    body: Option<TreeOut>,
+    commentsbody: Option<TreeOut>,
+}
+
+/// A tree for Python: XML plus the empty-string texts/tails XML cannot carry
+/// (see Node::empty_text_marks; rebuilt by _convert.tree_from_native)
+type TreeOut = (String, Vec<u32>);
+
+fn tree_out(n: Node) -> TreeOut {
+    (n.tostring(Method::Xml, None, false, false), n.empty_text_marks())
+}
+
+fn tree_xml(n: &Option<Node>) -> Option<TreeOut> {
+    n.map(tree_out)
+}
+
+fn tree_to_py(py: Python<'_>, t: &Option<TreeOut>) -> PyResult<PyObject> {
+    match t {
+        None => Ok(py.None()),
+        Some((xml, marks)) => Ok((str_to_py(py, xml)?, marks.clone()).into_pyobject(py)?.into_any().unbind()),
+    }
+}
+
+fn snapshot(d: Document) -> DocOut {
+    DocOut {
+        body: tree_xml(&d.body),
+        commentsbody: tree_xml(&d.commentsbody),
+        categories: d.categories.clone(),
+        tags: d.tags.clone(),
+        fields: vec![
+            ("title", d.title),
+            ("author", d.author),
+            ("url", d.url),
+            ("hostname", d.hostname),
+            ("description", d.description),
+            ("sitename", d.sitename),
+            ("date", d.date),
+            ("fingerprint", d.fingerprint),
+            ("id", d.id),
+            ("license", d.license),
+            ("comments", d.comments),
+            ("raw_text", d.raw_text),
+            ("text", d.text),
+            ("language", d.language),
+            ("image", d.image),
+            ("pagetype", d.pagetype),
+            ("filedate", d.filedate),
+        ],
+    }
+}
+
+fn doc_to_py(py: Python<'_>, d: DocOut) -> PyResult<PyObject> {
+    let out = PyDict::new(py);
+    for (k, v) in &d.fields {
+        out.set_item(k, opt_str_to_py(py, v)?)?;
+    }
+    for (k, v) in [("categories", &d.categories), ("tags", &d.tags)] {
+        match v {
+            None => out.set_item(k, py.None())?,
+            Some(list) => {
+                let l = PyList::empty(py);
+                for s in list {
+                    l.append(str_to_py(py, s)?)?;
+                }
+                out.set_item(k, l)?;
+            }
+        }
+    }
+    out.set_item("body", tree_to_py(py, &d.body)?)?;
+    out.set_item("commentsbody", tree_to_py(py, &d.commentsbody)?)?;
+    Ok(out.into_any().unbind())
+}
+
+fn prune_of(prune: Option<Vec<String>>) -> Option<rustfilatura::core::PruneXpath> {
+    prune.map(rustfilatura::core::PruneXpath)
+}
+
+// --- extraction entry points ------------------------------------------------------------------------------
+
+/// bare_extraction(...) -> dict | None
+#[pyfunction]
+#[pyo3(signature = (filecontent, url, opts, prune_xpath=None))]
+fn bare_extraction(py: Python<'_>, filecontent: &Bound<'_, PyAny>, url: Option<String>, opts: &Bound<'_, PyDict>, prune_xpath: Option<Vec<String>>) -> PyResult<PyObject> {
+    let input = convert_input(filecontent)?;
+    let spec = opts_from(opts)?;
+    let prune = prune_of(prune_xpath);
+    let res = py.allow_threads(|| {
+        let _scope = ArenaScope::new();
+        let options = spec.build();
+        with_input(&input, |i| rustfilatura::core::bare_extraction(i, url.as_deref(), &options, prune.as_ref())).map(|d| d.map(snapshot))
+    });
+    match res {
+        Ok(Some(d)) => doc_to_py(py, d),
+        Ok(None) => Ok(py.None()),
+        Err(e) => Err(to_py_err(py, e)),
+    }
+}
+
+/// internal_extraction(...) -> dict | None (Document with text set)
+#[pyfunction]
+#[pyo3(signature = (filecontent, url, record_id, opts, prune_xpath=None))]
+fn internal_extraction(
+    py: Python<'_>,
+    filecontent: &Bound<'_, PyAny>,
+    url: Option<String>,
+    record_id: Option<String>,
+    opts: &Bound<'_, PyDict>,
+    prune_xpath: Option<Vec<String>>,
+) -> PyResult<PyObject> {
+    let input = convert_input(filecontent)?;
+    let spec = opts_from(opts)?;
+    let prune = prune_of(prune_xpath);
+    let res = py.allow_threads(|| {
+        let _scope = ArenaScope::new();
+        let options = spec.build();
+        with_input(&input, |i| rustfilatura::core::internal_extraction(i, url.as_deref(), record_id.as_deref(), &options, prune.as_ref()))
+            .map(|d| d.map(snapshot))
+    });
+    match res {
+        Ok(Some(d)) => doc_to_py(py, d),
+        Ok(None) => Ok(py.None()),
+        Err(e) => Err(to_py_err(py, e)),
+    }
+}
+
+/// extract(...) -> str | None
+#[pyfunction]
+#[pyo3(signature = (filecontent, url, record_id, opts, prune_xpath=None))]
+fn extract(
+    py: Python<'_>,
+    filecontent: &Bound<'_, PyAny>,
+    url: Option<String>,
+    record_id: Option<String>,
+    opts: &Bound<'_, PyDict>,
+    prune_xpath: Option<Vec<String>>,
+) -> PyResult<PyObject> {
+    let input = convert_input(filecontent)?;
+    let spec = opts_from(opts)?;
+    let prune = prune_of(prune_xpath);
+    let res = py.allow_threads(|| {
+        let _scope = ArenaScope::new();
+        let options = spec.build();
+        with_input(&input, |i| rustfilatura::core::extract(i, url.as_deref(), record_id.as_deref(), &options, prune.as_ref()))
+    });
+    match res {
+        Ok(s) => opt_str_to_py(py, &s),
+        Err(e) => Err(to_py_err(py, e)),
+    }
+}
+
+/// extract_many(inputs, urls, record_ids, opts, prune_xpath, workers) -> list
+/// Each item is a str, None (nothing extracted) or an exception instance.
+#[pyfunction]
+#[pyo3(signature = (inputs, urls, record_ids, opts, prune_xpath=None, workers=0))]
+fn extract_many(
+    py: Python<'_>,
+    inputs: &Bound<'_, PyList>,
+    urls: Option<Vec<Option<String>>>,
+    record_ids: Option<Vec<Option<String>>>,
+    opts: &Bound<'_, PyDict>,
+    prune_xpath: Option<Vec<String>>,
+    workers: usize,
+) -> PyResult<PyObject> {
+    let mut owned = Vec::with_capacity(inputs.len());
+    for item in inputs.iter() {
+        owned.push(convert_input_mode(&item, true)?);
+    }
+    let n = owned.len();
+    let spec = opts_from(opts)?;
+    let prune = prune_of(prune_xpath);
+    let workers = if workers == 0 { std::thread::available_parallelism().map(|x| x.get()).unwrap_or(1) } else { workers }.min(n.max(1));
+    let results: Vec<Mutex<Option<rustfilatura::errors::Result<Option<String>>>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    py.allow_threads(|| {
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    let url = urls.as_ref().and_then(|u| u.get(i).cloned().flatten());
+                    let rid = record_ids.as_ref().and_then(|u| u.get(i).cloned().flatten());
+                    let r = {
+                        let _scope = ArenaScope::new();
+                        let options = spec.build();
+                        with_input(&owned[i], |inp| rustfilatura::core::extract(inp, url.as_deref(), rid.as_deref(), &options, prune.as_ref()))
+                    };
+                    *results[i].lock().unwrap() = Some(r);
+                });
+            }
+        });
+    });
+    let out = PyList::empty(py);
+    for r in results {
+        match r.into_inner().unwrap() {
+            Some(Ok(s)) => out.append(opt_str_to_py(py, &s)?)?,
+            Some(Err(e)) => out.append(to_py_err(py, e).into_value(py))?,
+            None => out.append(py.None())?,
+        }
+    }
+    Ok(out.into_any().unbind())
+}
+
+/// extract_metadata(filecontent, default_url, date_config, extensive, author_blacklist) -> dict
+#[pyfunction]
+#[pyo3(signature = (filecontent, default_url=None, date_config=None, extensive=true, author_blacklist=None))]
+fn extract_metadata(
+    py: Python<'_>,
+    filecontent: &Bound<'_, PyAny>,
+    default_url: Option<String>,
+    date_config: Option<&Bound<'_, PyAny>>,
+    extensive: bool,
+    author_blacklist: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyObject> {
+    let input = convert_input(filecontent)?;
+    let date = match date_config {
+        Some(d) if !d.is_none() => Some(date_params_from(d)?),
+        _ => None,
+    };
+    let blacklist = match author_blacklist {
+        Some(b) => strings_of(b)?,
+        None => Vec::new(),
+    };
+    let res = py.allow_threads(|| {
+        let _scope = ArenaScope::new();
+        with_input(&input, |i| rustfilatura::metadata::extract_metadata(i, default_url.as_deref(), date.as_ref(), extensive, &blacklist)).map(snapshot)
+    });
+    match res {
+        Ok(d) => doc_to_py(py, d),
+        Err(e) => Err(to_py_err(py, e)),
+    }
+}
+
+/// baseline(filecontent) -> (body_xml, text, length)
+#[pyfunction]
+fn baseline(py: Python<'_>, filecontent: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    let input = convert_input(filecontent)?;
+    let res = py.allow_threads(|| {
+        let _scope = ArenaScope::new();
+        with_input(&input, |i| rustfilatura::baseline::baseline(i).map(|(body, text, len)| (tree_out(body), text, len)))
+    });
+    match res {
+        Ok((b, t, l)) => Ok((tree_to_py(py, &Some(b))?, str_to_py(py, &t)?, l).into_pyobject(py)?.into_any().unbind()),
+        Err(e) => Err(to_py_err(py, e)),
+    }
+}
+
+/// html2txt(filecontent, clean) -> str
+#[pyfunction]
+#[pyo3(signature = (filecontent, clean=true))]
+fn html2txt(py: Python<'_>, filecontent: &Bound<'_, PyAny>, clean: bool) -> PyResult<PyObject> {
+    let input = convert_input(filecontent)?;
+    let res = py.allow_threads(|| {
+        let _scope = ArenaScope::new();
+        with_input(&input, |i| rustfilatura::baseline::html2txt(i, clean))
+    });
+    match res {
+        Ok(s) => Ok(str_to_py(py, &s)?.unbind()),
+        Err(e) => Err(to_py_err(py, e)),
+    }
+}
+
+/// decode_file(bytes, max_size) -> str (handle_compressed_file + detect_encoding + decode)
+#[pyfunction]
+#[pyo3(signature = (filecontent, max_size=None))]
+fn decode_file(py: Python<'_>, filecontent: &[u8], max_size: Option<usize>) -> PyResult<PyObject> {
+    let data = filecontent.to_vec();
+    let s = py.allow_threads(|| rustfilatura::utils::decode_file_bytes(&data, max_size));
+    Ok(str_to_py(py, &s)?.unbind())
+}
+
+/// detect_encoding(bytes) -> list[str]
+#[pyfunction]
+fn detect_encoding(py: Python<'_>, bytesobject: &[u8]) -> Vec<String> {
+    let data = bytesobject.to_vec();
+    py.allow_threads(|| rustfilatura::utils::detect_encoding(&data))
+}
+
+/// handle_compressed_file(bytes, max_size) -> bytes
+#[pyfunction]
+#[pyo3(signature = (filecontent, max_size=None))]
+fn handle_compressed_file(py: Python<'_>, filecontent: &[u8], max_size: Option<usize>) -> PyObject {
+    let out = rustfilatura::utils::handle_compressed_file(filecontent, max_size);
+    PyBytes::new(py, &out).into_any().unbind()
+}
+
+/// content_fingerprint(text) -> str
+#[pyfunction]
+fn content_fingerprint(content: &str) -> String {
+    rustfilatura::dedup::content_fingerprint(content)
+}
+
+/// courlan.fix_relative_urls(baseurl, url)
+#[pyfunction]
+fn fix_relative_urls(py: Python<'_>, baseurl: &str, url: &str) -> PyResult<String> {
+    rustfilatura::courlan::fix_relative_urls(baseurl, url).map_err(|e| to_py_err(py, e))
+}
+
+#[pymodule]
+fn _rustfilatura(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyLruCache>()?;
+    m.add("LRU_TEST", PyLruCache { inner: rustfilatura::dedup::LRU_TEST.clone() })?;
+    m.add_function(wrap_pyfunction!(bare_extraction, m)?)?;
+    m.add_function(wrap_pyfunction!(internal_extraction, m)?)?;
+    m.add_function(wrap_pyfunction!(extract, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_many, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_metadata, m)?)?;
+    m.add_function(wrap_pyfunction!(baseline, m)?)?;
+    m.add_function(wrap_pyfunction!(html2txt, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_file, m)?)?;
+    m.add_function(wrap_pyfunction!(detect_encoding, m)?)?;
+    m.add_function(wrap_pyfunction!(handle_compressed_file, m)?)?;
+    m.add_function(wrap_pyfunction!(content_fingerprint, m)?)?;
+    m.add_function(wrap_pyfunction!(fix_relative_urls, m)?)?;
+    net::register(m)?;
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    // the trafilatura release whose behaviour is reproduced
+    m.add("__trafilatura_version__", rustfilatura::xmlout::PKG_VERSION)?;
+    Ok(())
+}

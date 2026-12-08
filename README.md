@@ -1,0 +1,155 @@
+# rustfilatura
+
+**[trafilatura](https://github.com/adbar/trafilatura) 2.4.0, reimplemented in Rust: the same output, the same Python API, 3–5× faster on one core and ~20× with all cores.**
+
+rustfilatura is not "inspired by" trafilatura: it reproduces it. Every rule, XPath expression, regular expression, heuristic and
+threshold is ported, together with the parts of its dependencies that decide the output (lxml/libxml2 tree semantics,
+htmldate, courlan, dateparser, python-dateutil, charset_normalizer, urllib3, CPython's `re`, codecs and `_strptime`).
+The goal is byte-identical results, checked against trafilatura on every release-relevant code path.
+
+```python
+import rustfilatura as trafilatura   # drop-in
+
+downloaded = trafilatura.fetch_url("https://github.blog/2019-03-29-leader-spotlight-erin-spiceland/")
+trafilatura.extract(downloaded)                                  # same text as trafilatura
+trafilatura.extract(downloaded, output_format="markdown", with_metadata=True)
+trafilatura.bare_extraction(downloaded)                          # Document with lxml trees, as in trafilatura
+
+# extension: parallel batch extraction in native threads (GIL released)
+trafilatura.extract_many(list_of_html, output_format="json", workers=0)
+```
+
+## Benchmarks
+
+### Quality, output identity and speed (trafilatura's evaluation set)
+
+trafilatura's own benchmark data and metric: 990 annotated web pages
+([`tests/evaldata.json`](https://github.com/adbar/trafilatura/tree/master/tests)), each with text chunks that must
+and must not appear in the output; settings of trafilatura's benchmark (no comments, tables, no formatting).
+"Identical output" compares the extracted text with the version of trafilatura each port reproduces.
+Every system gets the same input (the page decoded as trafilatura decodes it); times are single-threaded
+extraction time, Apple M-series, Python 3.12.
+
+| System | Mode | Precision | Recall | Accuracy | F1 | Time (1 thread) | Identical output |
+|---|---|---|---|---|---|---|---|
+| trafilatura 2.4.0 (Python) | fallback | 0.908 | 0.948 | 0.926 | 0.928 | 11.27 s | (reference) |
+| **rustfilatura** | fallback | **0.908** | **0.948** | **0.926** | **0.928** | **3.18 s** | **990/990** vs 2.4.0 |
+| trafilatura-rs (PyPI, Hexay) | fallback | 0.907 | 0.946 | 0.925 | 0.926 | 2.49 s | 980/990 vs 2.3.1 |
+| trafilatura 2.3.1 (Python) | fallback | 0.907 | 0.946 | 0.925 | 0.926 | 15.48 s | (reference) |
+| crate `trafilatura` (nchapman/trafilatura-rs) | fallback | 0.897 | 0.936 | 0.914 | 0.916 | 8.57 s | 3/990 vs 2.4.0 |
+| crate `rs-trafilatura` | default | 0.850 | 0.936 | 0.886 | 0.891 | 13.40 s | 2/990 vs 2.4.0 |
+| trafilatura 2.4.0 (Python) | fast | 0.908 | 0.936 | 0.921 | 0.922 | 9.00 s | (reference) |
+| **rustfilatura** | fast | **0.908** | **0.936** | **0.921** | **0.922** | **2.38 s** | **990/990** vs 2.4.0 |
+| trafilatura-rs (PyPI, Hexay) | fast | 0.907 | 0.934 | 0.919 | 0.920 | 1.89 s | 990/990 vs 2.3.1 |
+| crate `trafilatura` (nchapman/trafilatura-rs) | fast | 0.903 | 0.920 | 0.911 | 0.911 | 5.19 s | 7/990 vs 2.4.0 |
+
+rustfilatura `extract_many` (all 10 cores, fallback): **0.54 s** for the 990 pages (21× trafilatura).
+
+How the other ports compare:
+
+- **trafilatura-rs on PyPI** ([Hexay/trafilatura-rs](https://github.com/Hexay/trafilatura-rs)) is a close
+  reproduction of trafilatura **2.3.1** (and 1.11): its quality is that of trafilatura 2.3.1, and its single-thread
+  extraction is ~20% faster than rustfilatura's. It covers the extraction functions (`extract`, `bare_extraction`,
+  `baseline`, `html2txt`, `extract_metadata`, `find_date`) and runs them in Rust only next to the trafilatura/lxml
+  versions it reproduces, falling back to Python trafilatura otherwise (e.g. with trafilatura 2.4.0 installed).
+- **The `trafilatura` crate** ([nchapman/trafilatura-rs](https://github.com/nchapman/trafilatura-rs), a port of
+  go-trafilatura) and **`rs-trafilatura`** (which adds its own page-type models) are independent extractors in the
+  trafilatura family rather than reproductions: different output, lower scores on this set.
+
+rustfilatura reproduces the current release (2.4.0) without needing trafilatura installed, covers the whole library
+(downloads, feeds, sitemaps, crawler, CLI, all output formats), and adds a parallel batch API.
+
+### Throughput and memory (1047-page test corpus, all output paths)
+
+| | trafilatura 2.4.0 | rustfilatura |
+|---|---|---|
+| `extract()` loop, 1 thread | 12.5 s | 3.4 s |
+| `extract(output_format="json", with_metadata=True)` loop | 21.0 s | 5.9 s |
+| `extract_many()`, 10 threads | — | 0.58 s |
+| small page, per call | 275 µs | 53 µs |
+| peak memory of the largest page (1.6 MB HTML) | +31 MB | +14 MB |
+| peak RSS, whole corpus, sequential (corpus itself: 192 MB) | 334 MB | 281 MB |
+
+### Reproduce
+
+```sh
+git clone https://github.com/adbar/trafilatura          # evaluation data (tests/)
+pip install trafilatura==2.4.0 . && cargo build --release --manifest-path bench/rust-ports/Cargo.toml
+python bench/run_benchmark.py --tests trafilatura/tests \
+    --hexay-python /path/to/env-with-trafilatura-rs/bin/python \
+    --ref231-python /path/to/env-with-trafilatura-2.3.1/bin/python \
+    --rust-ports-bin bench/rust-ports/target/release/rust-ports-bench
+```
+
+## What is covered
+
+| trafilatura module | rustfilatura |
+|---|---|
+| `core`: `extract`, `bare_extraction`, `extract_with_metadata` | native, identical output in txt / markdown / json / csv / xml / xmltei / html |
+| `metadata`, `json_metadata`, htmldate (`find_date`), dateparser, dateutil | native |
+| `baseline`, `html2txt`, `external` (readability, jusText fallbacks) | native |
+| `utils` (`load_html`, `decode_file`, charset detection), `deduplication` | native |
+| `downloads` (`fetch_url`, `fetch_response`, `is_live_page`, buffered downloads) | native HTTP client reproducing urllib3: retries, backoff, redirects, cookies, SSRF protection, TLS fallback |
+| `feeds`, `sitemaps`, `spider` (`focused_crawler`), courlan's `UrlStore` | native |
+| `cli`, `cli_utils` | `rustfilatura` command, same options and output as `trafilatura` |
+| `xml`, `htmlprocessing`, `main_extractor`, … (low-level helpers on lxml trees) | trafilatura's Python modules, shipped as is |
+
+## Exactness
+
+Everything below is compared with the Python libraries, output for output:
+
+- the extraction pipeline on a 1047-page corpus (UTF-8 and legacy encodings) in every output format and option
+  combination (fast, precision, recall, comments, tables, links, images, formatting, metadata, TEI), plus the full
+  Python API (`bare_extraction` trees included) and the 990-page evaluation set above;
+- htmldate/dateparser/dateutil on 51k date strings; charset detection on 5.3k files in 39 encodings; CPython codecs
+  on 400k fuzz cases; URL parsing, robots.txt and `UrlStore` on randomized operation sequences;
+- every regular expression the port compiles (5,338 patterns) against Python's `re`/`regex` on corpus snippets and
+  case-variant strings, including Python's own IGNORECASE rules (e.g. `İ`/`ı`);
+- downloads against local HTTP/HTTPS servers (redirects, retries, chunked/compressed bodies, malformed responses,
+  cookies), feeds/sitemaps/crawls on a test site, and 28 CLI invocations.
+
+The reference is trafilatura 2.4.0 running on CPython 3.12 with lxml 6.2.1 (libxml2 2.14.6), the setup the
+parity tests use. Python's Unicode tables and lxml's bundled libxml2 change between versions, which can change
+trafilatura's own output; rustfilatura's behaviour is fixed to that reference.
+
+Known differences:
+
+- Log records of the native network code are not emitted through Python's `logging` (CLI stderr differs; stdout and
+  exit codes do not).
+- Optional trafilatura extras are treated as not installed (py3langid, brotli, zstd, pycurl, PySocks):
+  results equal trafilatura's without them.
+- A pickled `UrlStore` uses its own format.
+- Characters U+100000–U+1007FF are used internally to carry lone surrogates.
+
+## Install
+
+```sh
+pip install rustfilatura           # Python >= 3.10
+```
+
+From source (Rust ≥ 1.80, a C compiler for the vendored libxml2):
+
+```sh
+pip install maturin && maturin develop --release
+```
+
+Command line: `rustfilatura -u https://example.org` (same options as `trafilatura`).
+
+## How it works
+
+- `crates/libxml2-sys`: vendored libxml2 2.14 (the parser lxml uses) plus a C shim reproducing lxml's
+  serialization and parser setup.
+- `crates/rustfilatura`: the port. A DOM layer with lxml's semantics (text/tail, `iter`, `strip_tags`, …), a native
+  XPath engine for trafilatura's expressions, `pyre` (Python `re`/`regex` syntax and semantics on top of
+  fancy-regex/regex), and the modules of trafilatura, htmldate, courlan and their dependencies.
+- `crates/rustfilatura-py`: pyo3 bindings and the Python package. The GIL is released during extraction; input
+  bytes/str are read in place; trees come back as lxml elements.
+
+Performance work: mimalloc for Rust and libxml2, per-extraction arenas freed on a background thread, DFA-only regex
+paths where captures are not needed, streaming text-length computations, zero-copy inputs. Details in
+[NOTES.md](NOTES.md).
+
+## License
+
+Apache-2.0, like trafilatura. See [NOTICE](NOTICE) for the projects whose code or data is ported or included.
+trafilatura is by Adrien Barbaresi; this project is not affiliated with it.

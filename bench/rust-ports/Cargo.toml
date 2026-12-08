@@ -1,0 +1,16 @@
+# Standalone harness for the other Rust ports (not part of the rustfilatura workspace).
+[package]
+name = "rust-ports-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+trafilatura = "=0.6.1"
+rs-trafilatura = "=0.2.2"
+serde_json = "1"
+
+[profile.release]
+opt-level = 3

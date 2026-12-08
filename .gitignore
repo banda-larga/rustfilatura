@@ -1,0 +1,12 @@
+/target/
+/bench/rust-ports/target/
+/bench/results/
+/.venv/
+/ref/
+__pycache__/
+*.so
+*.pyd
+*.dylib
+.DS_Store
+/dist/
+*.egg-info/

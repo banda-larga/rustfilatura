@@ -1,0 +1,30 @@
+rustfilatura
+Copyright 2026 banda-larga and contributors
+
+rustfilatura is a reimplementation in Rust of trafilatura 2.4.0 and of the parts of its
+dependencies that determine its output. It contains code translated from, data generated from,
+or files copied from the following projects, under their licenses:
+
+- trafilatura, htmldate, courlan — Copyright Adrien Barbaresi and contributors — Apache-2.0.
+  Several Python modules of trafilatura are shipped unchanged or with modified imports in
+  crates/rustfilatura-py/python/rustfilatura (settings, utils, deduplication, xml, external,
+  htmlprocessing, json_metadata, justext_lite, main_extractor, readability_lxml, xpaths, cli,
+  cli_utils), together with settings.cfg and data/tei_corpus.dtd.
+- jusText (justext_lite) — Copyright (c) 2011 Jan Pomikalek — BSD 2-Clause.
+- readability-lxml (readability_lxml) — Copyright (c) 2010 Arc90 Inc / Yuri Baburov — Apache-2.0.
+- libxml2 2.14 (vendored in crates/libxml2-sys/libxml2) — Copyright (C) 1998-2012 Daniel Veillard
+  and contributors — MIT (see crates/libxml2-sys/libxml2/Copyright).
+- lxml (tree and serialization semantics ported in dom.rs and trs_shim.c) — BSD 3-Clause.
+- dateparser (locale data in crates/rustfilatura/src/data/dateparser.json and parsing logic)
+  — Copyright Scrapinghub — BSD 3-Clause.
+- python-dateutil (dateutil_parser.rs) — Copyright Gustavo Niemeyer, Paul Ganssle and
+  contributors — Apache-2.0 / BSD 3-Clause.
+- charset_normalizer (charset_normalizer.rs, data/charset.json) — Copyright TAHRI Ahmed R. — MIT.
+- urllib3 (http.rs) — Copyright Andrey Petrov and contributors — MIT.
+- regex (mrab-regex; character class tables in rx_tables.rs and case tables) — Copyright
+  Matthew Barnett — Apache-2.0.
+- CPython standard library (re/sre case handling, codecs tables in data/codecs.bin, _strptime,
+  datetime, listsort, urllib.parse, urllib.robotparser, http.cookiejar, http.client, ipaddress,
+  difflib, html.entities, unicodedata-derived tables) — Copyright Python Software Foundation —
+  PSF License Agreement.
+- Unicode Character Database (derived tables) — Copyright Unicode, Inc. — Unicode License v3.
