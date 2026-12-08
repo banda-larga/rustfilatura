@@ -980,6 +980,7 @@ pub fn extract_links(
             }
         }
     }
+    let n_candidates = candidates.len();
     for link in candidates {
         let mut link = link;
         if !link.starts_with("http") {
@@ -1010,5 +1011,6 @@ pub fn extract_links(
         valid_set.insert(link.clone());
         validlinks.push(link);
     }
+    crate::pylog!(INFO, "courlan.core", "%s links found – %s valid links", n_candidates, validlinks.len());
     validlinks
 }

@@ -309,6 +309,8 @@ int trs_validate_dtd_file(xmlDocPtr doc, const char *path) {
     }
     vctxt->error = trs_generic_silent;
     vctxt->warning = trs_generic_silent;
+    /* every raised error also becomes the thread's last error: lxml's error_log.last_error */
+    xmlResetLastError();
     ret = xmlValidateDtd(vctxt, doc, dtd);
     xmlFreeValidCtxt(vctxt);
     xmlFreeDtd(dtd);
@@ -488,4 +490,19 @@ int trs_doc_has_attr_decls(xmlDocPtr doc) {
         return 0;
     return (doc->intSubset != NULL && doc->intSubset->attributes != NULL) ||
            (doc->extSubset != NULL && doc->extSubset->attributes != NULL);
+}
+
+/* the thread's last libxml2 error (after a failed validation): fields of lxml's _LogEntry */
+int trs_last_error(int *code, int *domain, int *level, int *line, int *col, const char **msg, const char **file) {
+    const xmlError *e = xmlGetLastError();
+    if (e == NULL || e->code == 0)
+        return 0;
+    *code = e->code;
+    *domain = e->domain;
+    *level = e->level;
+    *line = e->line;
+    *col = e->int2;
+    *msg = e->message;
+    *file = e->file;
+    return 1;
 }

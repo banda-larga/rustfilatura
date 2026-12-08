@@ -55,6 +55,9 @@ CALLS = [
     ("extract", {"fast": True, "url_blacklist": {"https://www.example.org/x"}, "url": "https://www.example.org/x", "with_metadata": True}),
     ("extract", {"favor_precision": True}),
     ("bare_extraction", {"with_metadata": True}),
+    ("extract", {"output_format": "markdown", "include_formatting": True, "include_links": True, "favor_recall": True}),
+    ("extract", {"include_comments": False, "include_tables": False, "output_format": "csv"}),
+    ("extract_metadata", {}),
 ]
 
 
@@ -65,11 +68,14 @@ def main() -> None:
     diffs, total = 0, 0
     missing: Counter = Counter()
     extra: Counter = Counter()
+    seen: Counter = Counter()
     for name, kwargs in CALLS:
         for p, data in zip(pages, raw):
             a = capture(level, getattr(trafilatura, name), data, **kwargs)
             b = capture(level, getattr(rustfilatura, name), data, **kwargs)
             total += 1
+            for r in a:
+                seen[(r[0], r[1], r[2].split(":")[0][:50])] += 1
             if a != b:
                 diffs += 1
                 ca, cb = Counter(a), Counter(b)
@@ -77,7 +83,9 @@ def main() -> None:
                     missing[(r[0], r[1], r[2][:70])] += 1
                 for r in cb - ca:
                     extra[(r[0], r[1], r[2][:70])] += 1
-    print(f"{total} calls, {diffs} with different records")
+    print(f"{total} calls, {diffs} with different records; record kinds seen in trafilatura's output:")
+    for (lv, lg, msg), n in sorted(seen.items(), key=lambda x: -x[1]):
+        print(f"  {n:6} {lv:8} {lg:30} {msg}")
     for (lv, lg, msg), n in missing.most_common(25):
         print(f"  missing x{n}: {lv} {lg}: {msg}")
     for (lv, lg, msg), n in extra.most_common(10):

@@ -111,3 +111,9 @@ mod tests {
         assert_eq!(str_repr("a\u{200b}"), "'a\\u200b'");
     }
 }
+
+/// repr of a str -> str dict, e.g. lxml's `element.attrib`: {'target': 'x'}
+pub fn dict_repr(items: &[(String, String)]) -> String {
+    let parts: Vec<String> = items.iter().map(|(k, v)| format!("{}: {}", str_repr(k), str_repr(v))).collect();
+    format!("{{{}}}", parts.join(", "))
+}

@@ -141,7 +141,7 @@ pub fn handle_link_list(linklist: &[String], params: &FeedParameters) -> Vec<Str
         match check_url(&link, false, false, params.lang.as_deref(), false, true) {
             Some((url, domain)) => {
                 if !params.ext && !link.contains("feed") && !is_similar_domain(&params.domain, &domain, 0.5) {
-                    // rejected, diverging domain names
+                    crate::pylog!(WARNING, "feeds", "Rejected, diverging domain names: %s %s", &params.domain, &domain);
                 } else {
                     output.push(url);
                 }
@@ -308,7 +308,10 @@ pub fn find_feed_urls(url: &str, target_lang: Option<&str>, external: bool, slee
     let (domain, baseurl) = get_hostinfo(url);
     let domain = match domain {
         Some(d) => d,
-        None => return vec![],
+        None => {
+            crate::pylog!(WARNING, "feeds", "Invalid URL: %s", url);
+            return vec![];
+        }
     };
     let sleep_time = sleep_time.unwrap_or_else(|| config.getfloat("DEFAULT", "SLEEP_TIME").unwrap_or(5.0));
     let params = FeedParameters::new(url, &domain, url, external, target_lang);
@@ -336,6 +339,7 @@ pub fn find_feed_urls(url: &str, target_lang: Option<&str>, external: bool, slee
             }
         }
         None => {
+            crate::pylog!(ERROR, "feeds", "Could not download web page: %s", url);
             if pystr::strip_chars(url, "/") != baseurl {
                 sleep_secs(sleep_time);
                 return try_homepage(&baseurl, target_lang, external, sleep_time, config);

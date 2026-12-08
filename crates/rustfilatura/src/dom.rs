@@ -2700,8 +2700,40 @@ pub fn parse_xml_recover(data: &[u8]) -> Option<Node> {
 }
 
 pub fn validate_dtd(root: Node, dtd_path: &str) -> bool {
+    validate_dtd_err(root, dtd_path).0
+}
+
+/// DTD validation with lxml's `error_log.last_error` as text when invalid
+/// ("<string>:1:0:ERROR:VALID:DTD_UNKNOWN_ELEM: No declaration for element foo")
+pub fn validate_dtd_err(root: Node, dtd_path: &str) -> (bool, Option<String>) {
     let p = CString::new(dtd_path).unwrap();
-    unsafe { x::trs_validate_dtd_file(root.doc_ptr(), p.as_ptr()) == 1 }
+    let ok = unsafe { x::trs_validate_dtd_file(root.doc_ptr(), p.as_ptr()) == 1 };
+    if ok {
+        return (true, None);
+    }
+    unsafe {
+        let (mut code, mut domain, mut level, mut line, mut col) = (0, 0, 0, 0, 0);
+        let (mut msg, mut file): (*const c_char, *const c_char) = (ptr::null(), ptr::null());
+        if x::trs_last_error(&mut code, &mut domain, &mut level, &mut line, &mut col, &mut msg, &mut file) == 0 {
+            return (false, None);
+        }
+        let mut message = if msg.is_null() { "unknown error".to_string() } else { CStr::from_ptr(msg).to_string_lossy().into_owned() };
+        if message.ends_with('\n') {
+            message.pop();
+        }
+        let filename = if file.is_null() { "<string>".to_string() } else { CStr::from_ptr(file).to_string_lossy().into_owned() };
+        let text = format!(
+            "{}:{}:{}:{}:{}:{}: {}",
+            filename,
+            line,
+            col,
+            crate::xmlerror_names::level_name(level),
+            crate::xmlerror_names::domain_name(domain),
+            crate::xmlerror_names::type_name(code),
+            message
+        );
+        (false, Some(text))
+    }
 }
 
 #[cfg(test)]

@@ -185,6 +185,15 @@ extern "C" {
     pub fn trs_xpath_ctxt_set_node(ctxt: *mut xmlXPathContext, doc: *mut xmlDoc, node: *mut xmlNode);
     pub fn trs_xpath_ctxt_user_data(ctxt: *mut xmlXPathContext) -> *mut c_void;
     pub fn trs_xpath_ctxt_set_user_data(ctxt: *mut xmlXPathContext, data: *mut c_void);
+    pub fn trs_last_error(
+        code: *mut c_int,
+        domain: *mut c_int,
+        level: *mut c_int,
+        line: *mut c_int,
+        col: *mut c_int,
+        msg: *mut *const c_char,
+        file: *mut *const c_char,
+    ) -> c_int;
     pub fn trs_validate_dtd_file(doc: *mut xmlDoc, path: *const c_char) -> c_int;
 
     // dict

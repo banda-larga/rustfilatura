@@ -118,13 +118,16 @@ Everything below is compared with the Python libraries, output for output:
   case-variant strings, including Python's own IGNORECASE rules (e.g. `İ`/`ı`);
 - downloads against local HTTP/HTTPS servers (redirects, retries, chunked/compressed bodies, malformed responses,
   cookies), feeds/sitemaps/crawls on a test site, and 28 CLI invocations;
+- log records (`tools/logging_test.py`, `tools/logging_net_test.py`, in CI): the record streams of both packages
+  on 11 call variants over 1,047 pages (11,517 calls), edge-case inputs and the network functions on a test site,
+  0 differences;
 - the module internals (`tools/internals_test.py`, in CI): every helper and constant against trafilatura, courlan and
   htmldate, including in-place tree changes and crawl-store contents (137,912 checks on 300 pages, 0 differences);
 - the HTML parser against lxml: every corpus page and a differential fuzz test on random byte documents
   (`tools/parse_fuzz.py`, in CI);
-- trafilatura's own test suite run against rustfilatura: 1,915 of the 1,999 tests that pass on trafilatura 2.4.0
-  pass; the others replace module functions with mocks (fake network responses, patched internals) or check log
-  messages, which the native code does not see or emit (see below).
+- trafilatura's own test suite run against rustfilatura: 1,921 of the 2,040 tests that pass on trafilatura 2.4.0
+  pass; the others replace module functions with mocks (canned network responses, patched internals such as
+  `core.trafilatura_sequence`), which the native code does not see (see below).
 
 The reference is trafilatura 2.4.0 running on CPython 3.12 with lxml 6.2.1 (libxml2 2.14.6), the setup the
 parity tests use. Python's Unicode tables and lxml's bundled libxml2 change between versions, which can change
@@ -141,8 +144,9 @@ Known differences:
   options, in-place changes to `settings.MANUALLY_CLEANED`, `MANUALLY_STRIPPED` and `CUT_EMPTY_ELEMS`, and a
   reassigned `deduplication.LRU_TEST`.
 - `UrlStore.urldict` is a read-only snapshot of the native store.
-- Log records of the native code (extraction, downloads, crawling) are not emitted through Python's `logging` (CLI
-  stderr differs; stdout and exit codes do not).
+- Log records: the INFO, WARNING and ERROR records of trafilatura, htmldate and courlan are emitted through Python's
+  `logging` by the same loggers (`rustfilatura.<module>`), with the same messages and arguments, so CLI stderr is the
+  same; the DEBUG records (traces of the extraction steps, shown with `-vv`) are not reproduced.
 - Of trafilatura's optional extras, py3langid is used when installed (language filter with `target_language`, the
   detected language in the metadata, the crawler's language check: identical to trafilatura with py3langid, tested
   in CI). The others are treated as not installed (brotli, zstd, pycurl, PySocks): results equal trafilatura's

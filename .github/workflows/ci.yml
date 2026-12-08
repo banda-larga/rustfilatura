@@ -42,6 +42,10 @@ jobs:
         run: |
           ls /tmp/trafilatura/tests/cache/*.html | head -80 > /tmp/internals_pages.txt
           python -W ignore tools/internals_test.py /tmp/internals_pages.txt
+      - name: Compare log records with trafilatura's
+        run: |
+          python -W ignore tools/logging_test.py /tmp/pages.txt 300 INFO
+          python -W ignore tools/logging_net_test.py
 
   parity-langid:
     # trafilatura with its optional language detector: target_language filtering, detected language

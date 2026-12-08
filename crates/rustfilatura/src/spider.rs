@@ -147,6 +147,7 @@ pub fn refresh_detection(
         None => String::new(),
     };
     if url2.is_empty() || pystr::lower(&url2).starts_with("javascript:") {
+        crate::pylog!(INFO, "spider", "no redirect found: %s", homepage);
         return unchanged;
     }
     let url2 = match urljoin(homepage, &url2) {
@@ -154,19 +155,26 @@ pub fn refresh_detection(
         Err(_) => return unchanged,
     };
     if pystr::rstrip_chars(&url2, "/") == pystr::rstrip_chars(homepage, "/") {
+        crate::pylog!(INFO, "spider", "refresh to the same page, skipping: %s", &url2);
         return unchanged;
     }
     if is_disallowed_by_robots(rules, homepage, &url2) {
+        crate::pylog!(INFO, "spider", "refresh target disallowed by robots.txt: %s", &url2);
         return unchanged;
     }
     sleep_secs(crawl_delay);
     let response = match fetch_response(&url2, false, false, config) {
         Some(r) if r.data.as_ref().map_or(false, |d| !d.is_empty()) && r.status == 200 => r,
-        _ => return (None, None),
+        _ => {
+            crate::pylog!(WARNING, "spider", "failed redirect: %s", &url2);
+            return (None, None);
+        }
     };
     if is_disallowed_by_robots(rules, homepage, &response.url) {
+        crate::pylog!(INFO, "spider", "refresh target redirected to a path disallowed by robots.txt: %s", &response.url);
         return unchanged;
     }
+    crate::pylog!(INFO, "spider", "successful redirect: %s", &response.url);
     (Some(decode_file_bytes(response.data.as_ref().unwrap(), None)), Some(response.url))
 }
 
@@ -184,8 +192,10 @@ pub fn probe_alternative_homepage(
     let mut homepage = homepage.to_string();
     if response.url != homepage {
         if is_disallowed_by_robots(rules, &homepage, &response.url) {
+            crate::pylog!(INFO, "spider", "homepage redirected to a path disallowed by robots.txt: %s", &response.url);
             return (None, None, None);
         }
+        crate::pylog!(INFO, "spider", "followed homepage redirect: %s", &response.url);
         homepage = response.url.clone();
     }
     let htmlstring = decode_file_bytes(response.data.as_ref().unwrap(), None);
@@ -224,7 +234,10 @@ pub fn parse_robots(robots_url: &str, data: &str) -> Option<RobotFileParser> {
     let lines = pystr::splitlines(data);
     match rules.parse(&lines) {
         Ok(()) => Some(rules),
-        Err(_) => None,
+        Err(e) => {
+            crate::pylog!(ERROR, "spider", "cannot read robots.txt: %s", e.to_string());
+            None
+        }
     }
 }
 
@@ -312,6 +325,7 @@ pub fn process_response(store: &Store, response: Option<&Response>, params: &Cra
         return Ok(());
     }
     if is_disallowed_by_robots(params.rules.as_ref(), &params.base, &response.url) {
+        crate::pylog!(INFO, "spider", "redirected to a path disallowed by robots.txt: %s", &response.url);
         return Ok(());
     }
     let url = if final_base == params.base { response.url.clone() } else { params.base.clone() };

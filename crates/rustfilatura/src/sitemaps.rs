@@ -88,9 +88,13 @@ impl SitemapObject {
         }
         let newdomain = match extract_domain(&link, None) {
             Some(d) => d,
-            None => return false,
+            None => {
+                crate::pylog!(ERROR, "sitemaps", "couldn't extract domain: %s", &link);
+                return false;
+            }
         };
         if !self.external && !WHITELISTED_PLATFORMS.is_search_match(&newdomain) && !is_similar_domain(&self.domain, &newdomain, 0.5) {
+            crate::pylog!(WARNING, "sitemaps", "link discarded, diverging domain names: %s %s", &self.domain, &newdomain);
             return false;
         }
         let is_sitemap = is_sitemap.unwrap_or_else(|| DETECT_SITEMAP_LINK.is_search_match(&link));
@@ -221,14 +225,17 @@ pub fn parse_sitemap(content: &str, url: &str, target_lang: Option<&str>, extern
     let (domainname, baseurl) = get_hostinfo(url);
     let domainname = match domainname {
         Some(d) => d,
-        None => return vec![],
+        None => {
+            crate::pylog!(WARNING, "sitemaps", "invalid URL: %s", url);
+            return vec![];
+        }
     };
     let mut sitemap = SitemapObject::new(&baseurl, &domainname, vec![], target_lang, external, (**DEFAULT_CONFIG).clone());
     sitemap.current_url = url.to_string();
     sitemap.content = pystr::lstrip_chars(content, LEADING_SPACE).to_string();
     sitemap.process();
     if sitemap.encode_error {
-        // except UnicodeEncodeError: invalid Unicode in sitemap
+        crate::pylog!(WARNING, "sitemaps", "invalid Unicode in sitemap: %s", url);
         return vec![];
     }
     let mut all = sitemap.urls;
@@ -255,10 +262,14 @@ pub fn sitemap_search(
     let (domainname, baseurl) = get_hostinfo(url);
     let domainname = match domainname {
         Some(d) => d,
-        None => return vec![],
+        None => {
+            crate::pylog!(WARNING, "sitemaps", "invalid URL: %s", url);
+            return vec![];
+        }
     };
     let sleep_time = sleep_time.unwrap_or_else(|| config.getfloat("DEFAULT", "SLEEP_TIME").unwrap_or(5.0));
     if !is_live_page(&baseurl, config) {
+        crate::pylog!(WARNING, "sitemaps", "base URL unreachable, dropping sitemap: %s", url);
         return vec![];
     }
     let mut urlfilter: Option<String> = None;
@@ -336,6 +347,7 @@ pub fn is_plausible_sitemap(url: &str, contents: Option<&str>) -> bool {
     if (POTENTIAL_SITEMAP.is_search_match(&url) && !SITEMAP_FORMAT.matches_at_start(contents))
         || HTML_START.is_search_match(pystr::prefix_chars(contents, 150))
     {
+        crate::pylog!(WARNING, "sitemaps", "not a valid XML sitemap: %s", &url);
         return false;
     }
     true

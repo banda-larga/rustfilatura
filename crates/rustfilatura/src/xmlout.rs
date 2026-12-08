@@ -322,7 +322,7 @@ pub fn build_tei_output(docmeta: &Document) -> Result<Node> {
 }
 
 /// check_tei(xmldoc, url)
-pub fn check_tei(xmldoc: Node, _url: Option<&str>) -> Result<Node> {
+pub fn check_tei(xmldoc: Node, url: Option<&str>) -> Result<Node> {
     // convert head tags (live iteration)
     let mut it = xmldoc.iter(Tags::Names(&["head"]));
     while let Some(mut elem) = it.next() {
@@ -352,6 +352,7 @@ pub fn check_tei(xmldoc: Node, _url: Option<&str>) -> Result<Node> {
     }
     for elem in xmldoc.findall(".//text/body//*") {
         if !TEI_VALID_TAGS.contains(&elem.tag()) {
+            crate::pylog!(WARNING, "xml", "not a TEI element, removing: %s %s", elem.tag(), url);
             merge_with_parent(elem, false)?;
             continue;
         }
@@ -366,6 +367,7 @@ pub fn check_tei(xmldoc: Node, _url: Option<&str>) -> Result<Node> {
         }
         for attribute in elem.attrib_keys() {
             if !TEI_VALID_ATTRS.contains(&attribute.as_str()) {
+                crate::pylog!(WARNING, "xml", "not a valid TEI attribute, removing: %s in %s %s", &attribute, elem.tag(), url);
                 elem.del_attr(&attribute);
             }
         }
@@ -375,7 +377,11 @@ pub fn check_tei(xmldoc: Node, _url: Option<&str>) -> Result<Node> {
 
 pub fn validate_tei(xmldoc: Node) -> bool {
     let path = crate::resources::tei_dtd_path();
-    dom::validate_dtd(xmldoc, &path)
+    let (ok, last_error) = dom::validate_dtd_err(xmldoc, &path);
+    if !ok {
+        crate::pylog!(WARNING, "xml", "not a valid TEI document: %s", last_error);
+    }
+    ok
 }
 
 fn code_fence(text: &str, min_len: usize) -> String {
@@ -817,8 +823,13 @@ pub fn replace_element_text(element: Node, include_formatting: bool, in_cell: bo
         let stripped = pystr::strip(&elem_text).to_string();
         if !stripped.is_empty() {
             let target = element.get("target").filter(|t| !t.is_empty());
+            if target.is_none() {
+                crate::pylog!(WARNING, "xml", "missing link attribute: %s %s'", &elem_text, crate::pyfmt::dict_repr(&element.attrib_items()));
+            }
             let link_text = md_link(&stripped, target.as_deref(), false);
             elem_text = replace_first(&elem_text, &stripped, &link_text);
+        } else {
+            crate::pylog!(WARNING, "xml", "empty link: %s %s", &elem_text, crate::pyfmt::dict_repr(&element.attrib_items()));
         }
     }
     if tag == "cell" {
@@ -1133,7 +1144,11 @@ fn define_publisher_string(docmeta: &Document) -> String {
             return format!("{} ({})", pystr::strip(s), h);
         }
     }
-    host.or(site).unwrap_or_else(|| "N/A".to_string())
+    let publisher = host.or(site).unwrap_or_else(|| "N/A".to_string());
+    if publisher == "N/A" {
+        crate::pylog!(WARNING, "xml", "no publisher for URL %s", docmeta.url.as_deref());
+    }
+    publisher
 }
 
 fn sub_text(parent: Node, tag: &str, attrs: &[(&str, &str)], text: Option<&str>) -> Result<Node> {
@@ -1179,6 +1194,9 @@ pub fn write_fullheader(teidoc: Node, docmeta: &Document) -> Result<Node> {
         .filter(|s| !s.is_empty())
         .collect();
     let sigle = sigle_parts.join(", ");
+    if sigle.is_empty() {
+        crate::pylog!(WARNING, "xml", "no sigle for URL %s", docmeta.url.as_deref());
+    }
     let title_parts: Vec<&str> =
         [docmeta.title.as_deref(), Some(sigle.as_str())].into_iter().flatten().filter(|s| !s.is_empty()).collect();
     source_bibl.set_text(Some(&title_parts.join(", ")))?;

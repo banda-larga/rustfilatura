@@ -196,9 +196,7 @@ pub fn load_cookie_file(filename: &str) -> SharedJar {
     }
     let (jar, err) = CookieJar::load_mozilla(filename);
     if let Some(e) = err {
-        if std::env::var_os("RUSTFILATURA_LOG").is_some() {
-            eprintln!("cannot load cookie file: {} {}", filename, e);
-        }
+        crate::pylog!(ERROR, "downloads", "cannot load cookie file: %s %s", filename, e.to_string());
     }
     let jar: SharedJar = std::sync::Arc::new(Mutex::new(jar));
     cache.push((filename.to_string(), jar.clone()));

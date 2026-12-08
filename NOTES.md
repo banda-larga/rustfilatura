@@ -341,3 +341,14 @@ Test corpora: `ref/trafilatura/tests/cache` (117 html), `ref/trafilatura/tests/e
   filtered by language.
 - Windows: not built yet. libxml2 needs a Windows config and libiconv (lxml's Windows wheels link it statically);
   only workable through CI iterations.
+
+### 2026-12-08 (cont.) log records
+- `log.rs`: `pylog!(LEVEL, "module", "template %s", args...)` records into a thread-local capture opened by the Python
+  proxy `_logging.native` with the lowest effective level of the package/dependency loggers; records are emitted
+  after the call through `logging.getLogger("rustfilatura.<module>")` (or `htmldate.*`/`courlan.*`). Worker threads
+  of `extract_many` carry the threshold and hand their records back.
+- Ported: core, utils (parsing/decoding, length checks), language filter, xml (TEI validation in lxml's `_LogEntry`
+  format via `trs_last_error` + `xmlerror_names.rs`, invalid TEI elements/attributes, links, publisher, sigle),
+  downloads, feeds, sitemaps, spider, courlan.extract_links.
+- Verified: `tools/logging_test.py corpus 1047 INFO` 11,517 calls 0 diffs; edge-case inputs 85/85;
+  `tools/logging_net_test.py` 16/16. Not ported: DEBUG records.

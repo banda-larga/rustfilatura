@@ -28,6 +28,7 @@ def lxml_dump(doc, remove_comments):
 
 def main():
     binary = sys.argv[1]
+    print('lxml', etree.LXML_VERSION, 'libxml2', etree.LIBXML_VERSION, 'compiled', etree.LIBXML_COMPILED_VERSION)
     count = int(sys.argv[2]) if len(sys.argv) > 2 else 3000
     rng = random.Random(int(sys.argv[3]) if len(sys.argv) > 3 else 1)
     failures = 0
@@ -52,10 +53,13 @@ def main():
             for path, doc in docs:
                 with open(os.path.join(out, os.path.basename(path) + '.xml'), encoding='utf-8') as f:
                     got = f.read()
-                if got != lxml_dump(doc, remove_comments):
+                want = lxml_dump(doc, remove_comments)
+                if got != want:
                     failures += 1
                     if failures <= 5:
                         print('MISMATCH', repr(doc[:200]))
+                        print('   lxml:', repr(want[:300]))
+                        print('   rust:', repr(got[:300]))
     print(f'{2 * count} documents, {failures} mismatches')
     sys.exit(1 if failures else 0)
 

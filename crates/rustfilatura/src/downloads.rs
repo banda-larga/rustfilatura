@@ -123,11 +123,11 @@ fn send_urllib_request(url: &str, no_ssl: bool, config: &Config) -> Result<Optio
             if !no_ssl && ssl {
                 return Err(SendError::SslRetry(reason));
             }
-            log_error(&format!("download error: {} {}", url, reason));
+            crate::pylog!(ERROR, "downloads", "download error: %s %s", url, reason);
             return Ok(None);
         }
         Err(e) => {
-            log_error(&format!("download error: {} {}", url, e));
+            crate::pylog!(ERROR, "downloads", "download error: %s %s", url, e.to_string());
             return Ok(None);
         }
     };
@@ -135,7 +135,7 @@ fn send_urllib_request(url: &str, no_ssl: bool, config: &Config) -> Result<Optio
     let data = match resp.read_decoded(max) {
         Ok(d) => d,
         Err(e) => {
-            log_error(&format!("download error: {} {}", url, e));
+            crate::pylog!(ERROR, "downloads", "download error: %s %s", url, e.to_string());
             return Ok(None);
         }
     };
@@ -144,11 +144,6 @@ fn send_urllib_request(url: &str, no_ssl: bool, config: &Config) -> Result<Optio
     Ok(Some(r))
 }
 
-fn log_error(msg: &str) {
-    if std::env::var_os("RUSTFILATURA_LOG").is_some() {
-        eprintln!("{}", msg);
-    }
-}
 
 /// fetch_response(url, decode, no_ssl, config)
 pub fn fetch_response(url: &str, decode: bool, no_ssl: bool, config: &Config) -> Option<Response> {
@@ -156,9 +151,10 @@ pub fn fetch_response(url: &str, decode: bool, no_ssl: bool, config: &Config) ->
         Ok(r) => r,
         Err(SendError::SslRetry(err)) => {
             if !cfg_bool(config, "INSECURE_SSL_FALLBACK", true) {
-                log_error(&format!("SSL error, INSECURE_SSL_FALLBACK is off: {} {}", url, err));
+                crate::pylog!(ERROR, "downloads", "SSL error, INSECURE_SSL_FALLBACK is off: %s %s", url, err);
                 return None;
             }
+            crate::pylog!(WARNING, "downloads", "retrying after SSL error: %s %s", url, err);
             send_urllib_request(url, true, config).unwrap_or(None)
         }
     };
@@ -183,14 +179,14 @@ pub fn fetch_url(url: &str, no_ssl: bool, config: Option<&Config>, options: Opti
         None => Extractor::new(crate::settings::ExtractorArgs { config: Some(config.clone()), ..Default::default() }).ok()?,
     };
     if response.status != 200 {
-        log_error(&format!("not a 200 response: {} for URL {}", response.status, url));
+        crate::pylog!(ERROR, "downloads", "not a 200 response: %s for URL %s", response.status, url);
         return None;
     }
     let len = match &response.html {
         Some(h) if !h.is_empty() => h.chars().count(),
         _ => response.data.as_ref().map_or(0, |d| d.len()),
     };
-    if crate::utils::is_acceptable_length(len, &opts) {
+    if crate::utils::is_acceptable_length_logged(len, &opts, Some(url)) {
         response.html
     } else {
         None

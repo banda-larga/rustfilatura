@@ -103,6 +103,7 @@ pub fn handle_compressed_file(filecontent: &[u8], max_size: Option<usize>) -> Ve
         if let Some(v) = bounded_gzip_members(filecontent, max_size) {
             return v;
         }
+        crate::pylog!(WARNING, "utils", "invalid or oversized GZ file");
     } else if let Some(v) = bounded_inflate(filecontent, max_size) {
         return v;
     }
@@ -132,6 +133,7 @@ pub fn decode_file_bytes(filecontent: &[u8], max_size: Option<usize>) -> String 
             }
             return s;
         }
+        crate::pylog!(WARNING, "utils", "wrong encoding detected: %s", &enc);
     }
     crate::surrogates::decode_utf8_replace(&filecontent)
 }
@@ -415,7 +417,13 @@ pub fn lxml_html_postprocess(doc: Node, is_full_html: bool) -> Result<Node> {
 
 /// fromstring_bytes(htmlobject)
 pub fn fromstring_bytes(htmlobject: &str) -> Option<Node> {
-    html_fromstring_mode(htmlobject, true, true).ok()
+    match html_fromstring_mode(htmlobject, true, true) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            crate::pylog!(ERROR, "utils", "lxml parser bytestring %s", e.msg);
+            None
+        }
+    }
 }
 
 /// same, used by external.try_readability
@@ -473,13 +481,23 @@ pub fn load_html(input: HtmlInput, max_size: Option<usize>) -> Result<Option<Nod
         tree = fromstring_bytes(&text);
         fallback_parse = true;
     } else {
-        tree = html_fromstring(&text, true).ok();
+        tree = match html_fromstring(&text, true) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                // a ValueError goes to the bytes parser silently, other errors are logged
+                if !e.is_value_error() {
+                    crate::pylog!(ERROR, "utils", "lxml parsing failed: %s", e.msg);
+                }
+                None
+            }
+        };
     }
     if (tree.is_none() || tree.unwrap().len() < 1) && !fallback_parse {
         tree = fromstring_bytes(&text);
     }
     if let Some(t) = tree {
         if check_flag && t.len() < 2 {
+            crate::pylog!(ERROR, "utils", "parsed tree length: %s, wrong data type or not valid HTML", t.len());
             tree = None;
         }
     }
@@ -706,6 +724,20 @@ pub fn is_image_file(imagesrc: Option<&str>) -> bool {
             IMAGE_EXTENSION.is_match(s)
         }
     }
+}
+
+/// is_acceptable_length(my_len, options, url), with trafilatura's log records
+pub fn is_acceptable_length_logged(my_len: usize, options: &Extractor, url: Option<&str>) -> bool {
+    let url = url.filter(|u| !u.is_empty()).or(options.url.as_deref());
+    if (my_len as i64) < options.min_file_size {
+        crate::pylog!(ERROR, "utils", "too small/incorrect for URL %s", url);
+        return false;
+    }
+    if (my_len as i64) > options.max_file_size {
+        crate::pylog!(ERROR, "utils", "too large: length %s for URL %s", my_len, url);
+        return false;
+    }
+    true
 }
 
 pub fn is_acceptable_length(my_len: usize, options: &Extractor) -> bool {
