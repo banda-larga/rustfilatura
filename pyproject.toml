@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "rustfilatura"
 version = "0.1.0"
-description = "trafilatura 2.4.0 reimplemented in Rust: identical output and Python API, 3-20x faster"
+description = "trafilatura 2.4.0 reimplemented in Rust: identical output and Python API, ~5.5x faster single-threaded, ~35x with extract_many"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
