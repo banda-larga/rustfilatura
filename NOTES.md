@@ -219,3 +219,22 @@ Test corpora: `ref/trafilatura/tests/cache` (117 html), `ref/trafilatura/tests/e
 - Peak RSS, 1047 files (data alone: bytes 192MB, str 350MB): extract_many 10 workers bytes 604 -> ~430MB,
   str 805 -> ~650MB; workers=1 461 -> 285MB; extract loop 303 -> ~285MB (trafilatura: 330MB). Per document
   (largest pages) rustfilatura needs roughly half of Python's peak (nymag 14MB vs 31MB).
+
+### 2026-12-08 (cont.) memory modes (bump region for libxml2)
+- xmlalloc.rs installs libxml2's allocator. fast (default): inside an extraction (outermost ArenaScope) libxml2
+  blocks are bump-allocated in a per-thread region (16-byte header with size for realloc), free is a no-op, the
+  region is reset when the outermost scope ends (chunks kept up to 32 MB, freed at thread exit). low
+  (RUSTFILATURA_MEMORY=low / set_memory_mode("low")): mimalloc blocks without header, early release, background
+  frees. free/realloc tell region blocks apart by address (this thread's chunks); global flags skip the
+  thread-local lookup when no bump scope is active / no region exists. Long-lived libxml2 objects (cached
+  compiled XPath + context, used for expressions fastxpath does not handle) are created and evaluated with
+  outside_arena; libxml2's per-thread state is set up by init() before any scope; xmlResetLastError at reset.
+- trs_fast_copy (C shim): deepcopy without dictionary lookups (names shared), text shared when it is a region
+  block of the same dictionary (never freed or written in place: appends realloc into a new block), inline compact
+  text duplicated, IDs registered like xmlCopyPropInternal; falls back to xmlDocCopyNode for namespaces, entity
+  refs and other node kinds. RUSTFILATURA_CHECK_COPY=1 compares with xmlDocCopyNode (0 mismatches, 5 configs).
+- RUSTFILATURA_POISON_REGION=1 fills chunks with 0xA5 at each reset: full corpus matrix, Python API test,
+  extract_many in both modes, repeated prune_xpath (libxml2 XPath path), downloads/feeds/sitemaps/crawls and CLI
+  suites all identical with poisoning on.
+- Eval set (990 pages, 1 thread): fallback 3.18 -> 2.70 s, fast 2.38 -> 2.08 s (Hexay's 2.3.1 port: 2.49 / 1.89 s);
+  extract_many 0.54 -> 0.40 s. Corpus: txt 2.9 s, json+metadata 5.2 s, small page 47 us; low mode ~15-20% slower.

@@ -164,6 +164,8 @@ pub type xmlXPathFunction =
 extern "C" {
     // shim
     pub fn trs_init();
+    pub fn trs_fast_copy(node: *mut xmlNode, doc: *mut xmlDoc) -> *mut xmlNode;
+    pub fn trs_set_region_check(f: Option<unsafe extern "C" fn(*const c_void) -> c_int>);
     pub fn trs_thread_init();
     pub fn trs_free(p: *mut c_void);
     pub fn trs_parse_html(buf: *const c_char, len: c_int, encoding: *const c_char, options: c_int,
@@ -228,6 +230,7 @@ extern "C" {
     pub fn xmlNewNs(node: *mut xmlNode, href: *const xmlChar, prefix: *const xmlChar) -> *mut xmlNs;
     pub fn xmlSearchNsByHref(doc: *mut xmlDoc, node: *mut xmlNode, href: *const xmlChar) -> *mut xmlNs;
     pub fn xmlStrdup(s: *const xmlChar) -> *mut xmlChar;
+    pub fn xmlResetLastError();
     pub fn xmlMemSetup(
         free_func: Option<unsafe extern "C" fn(*mut c_void)>,
         malloc_func: Option<unsafe extern "C" fn(usize) -> *mut c_void>,

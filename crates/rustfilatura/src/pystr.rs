@@ -380,16 +380,29 @@ impl SplitLen {
     }
     pub fn push_bytes(&mut self, b: &[u8]) {
         if b.is_ascii() {
-            for &c in b {
-                if matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | 0x1c..=0x1f) {
-                    self.in_token = false;
-                } else {
-                    if !self.in_token {
-                        self.tokens += 1;
-                        self.in_token = true;
-                    }
-                    self.chars += 1;
+            // branch-free: count non-space bytes and space -> non-space transitions
+            // (Python whitespace in ASCII: \t \n \x0b \x0c \r \x1c-\x1f and space)
+            const WS: [u8; 128] = {
+                let mut t = [0u8; 128];
+                let mut i = 0;
+                while i < 128 {
+                    t[i] = matches!(i as u8, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | 0x1c..=0x1f) as u8;
+                    i += 1;
                 }
+                t
+            };
+            let mut prev_ws = (!self.in_token) as usize;
+            let (mut chars, mut tokens) = (0usize, 0usize);
+            for &c in b {
+                let ws = WS[c as usize] as usize;
+                chars += 1 - ws;
+                tokens += prev_ws & (1 - ws);
+                prev_ws = ws;
+            }
+            self.chars += chars;
+            self.tokens += tokens;
+            if !b.is_empty() {
+                self.in_token = prev_ws == 0;
             }
         } else {
             for c in String::from_utf8_lossy(b).chars() {

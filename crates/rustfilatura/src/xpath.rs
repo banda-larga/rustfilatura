@@ -328,7 +328,8 @@ impl XPath {
     /// Check that the expression compiles (lxml raises XPathSyntaxError in the constructor).
     pub fn compile_check(&self) -> Result<()> {
         init();
-        COMPILED.with(|c| self.ensure(&mut c.borrow_mut()).map(|_| ()))
+        // the compiled expression and its context are cached across extractions
+        crate::xmlalloc::outside_arena(|| COMPILED.with(|c| self.ensure(&mut c.borrow_mut()).map(|_| ())))
     }
 
     fn ensure<'a>(&self, map: &'a mut HashMap<usize, Compiled>) -> Result<&'a Compiled> {
@@ -375,7 +376,8 @@ impl XPath {
 
     pub fn eval_libxml(&self, node: Node) -> Result<XValue> {
         init();
-        COMPILED.with(|c| {
+        // cached compiled expression/context (and its object cache) must not live in the region
+        crate::xmlalloc::outside_arena(|| COMPILED.with(|c| {
             let mut map = c.borrow_mut();
             let comp = self.ensure(&mut map)?;
             unsafe {
@@ -385,7 +387,7 @@ impl XPath {
                 x::trs_xpath_ctxt_set_node(comp.ctxt, ptr::null_mut(), ptr::null_mut());
                 finish(obj)
             }
-        })
+        }))
     }
 
     /// `bool(xpath(element))`

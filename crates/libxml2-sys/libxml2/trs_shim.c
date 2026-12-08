@@ -295,3 +295,159 @@ int trs_validate_dtd_file(xmlDocPtr doc, const char *path) {
     xmlFreeDtd(dtd);
     return ret;
 }
+
+/*
+ * Deep copy of an element subtree into `doc`, equivalent to xmlDocCopyNode(node, doc, 1) for
+ * the trees trafilatura builds, without name dictionary lookups: names are shared with the source
+ * (only valid when the allocator never frees, i.e. rustfilatura's bump region). Text content is
+ * duplicated, element line numbers kept, IDs registered as xmlCopyPropInternal does.
+ * Returns NULL (nothing to free in the region) when the subtree holds anything else
+ * (namespaces, entity references, XInclude nodes...): the caller then uses xmlDocCopyNode.
+ */
+/* set by rustfilatura: is `p` a block of the calling thread's bump region? */
+static int (*trs_region_check)(const void *p) = NULL;
+
+void trs_set_region_check(int (*f)(const void *p)) { trs_region_check = f; }
+
+static xmlNodePtr trs_copy_one(xmlNodePtr node, xmlDocPtr doc, xmlNodePtr parent) {
+    xmlNodePtr ret;
+    switch (node->type) {
+        case XML_ELEMENT_NODE:
+            if ((node->ns != NULL) || (node->nsDef != NULL))
+                return NULL;
+            break;
+        case XML_TEXT_NODE:
+        case XML_CDATA_SECTION_NODE:
+        case XML_PI_NODE:
+        case XML_COMMENT_NODE:
+            break;
+        default:
+            return NULL;
+    }
+    ret = (xmlNodePtr) xmlMalloc(sizeof(xmlNode));
+    if (ret == NULL)
+        return NULL;
+    memset(ret, 0, sizeof(xmlNode));
+    ret->type = node->type;
+    ret->doc = doc;
+    ret->parent = parent;
+    ret->name = node->name; /* xmlStringText & co. are static, other names are shared */
+    if (node->type != XML_ELEMENT_NODE) {
+        if (node->content != NULL) {
+            /* region text is never freed nor written in place (appends realloc into a new
+               block): share it; inline (compact) and other buffers are duplicated */
+            /* same dictionary only: dictionary-interned text stays recognizable as such
+               (xmlTextAddContent tests xmlDictOwns(doc->dict, content)) */
+            if (node->content != (xmlChar *) &node->properties && trs_region_check != NULL &&
+                node->doc != NULL && doc != NULL && node->doc->dict == doc->dict &&
+                trs_region_check(node->content))
+                ret->content = node->content;
+            else {
+                ret->content = xmlStrdup(node->content);
+                if (ret->content == NULL)
+                    return NULL;
+            }
+        }
+        return ret;
+    }
+    ret->line = node->line;
+    {
+        xmlAttrPtr attr = node->properties, prev = NULL;
+        while (attr != NULL) {
+            xmlAttrPtr a;
+            xmlNodePtr child, last = NULL;
+            if (attr->ns != NULL)
+                return NULL;
+            a = (xmlAttrPtr) xmlMalloc(sizeof(xmlAttr));
+            if (a == NULL)
+                return NULL;
+            memset(a, 0, sizeof(xmlAttr));
+            a->type = XML_ATTRIBUTE_NODE;
+            a->name = attr->name;
+            a->doc = doc;
+            a->parent = ret;
+            for (child = attr->children; child != NULL; child = child->next) {
+                xmlNodePtr c;
+                if (child->type != XML_TEXT_NODE)
+                    return NULL;
+                c = trs_copy_one(child, doc, (xmlNodePtr) a);
+                if (c == NULL)
+                    return NULL;
+                if (last == NULL)
+                    a->children = c;
+                else {
+                    last->next = c;
+                    c->prev = last;
+                }
+                last = c;
+            }
+            a->last = last;
+            if (prev == NULL)
+                ret->properties = a;
+            else {
+                prev->next = a;
+                a->prev = prev;
+            }
+            prev = a;
+            /* IDs, as xmlCopyPropInternal */
+            if ((doc != NULL) && (node->doc != NULL) && (attr->children != NULL)) {
+                int res = xmlIsID(node->doc, node, attr);
+                if (res < 0)
+                    return NULL;
+                if (res != 0) {
+                    xmlChar *id = xmlNodeGetContent((xmlNodePtr) attr);
+                    if (id == NULL)
+                        return NULL;
+                    res = xmlAddIDSafe(a, id);
+                    xmlFree(id);
+                    if (res < 0)
+                        return NULL;
+                }
+            }
+            attr = attr->next;
+        }
+    }
+    return ret;
+}
+
+xmlNodePtr trs_fast_copy(xmlNodePtr node, xmlDocPtr doc) {
+    xmlNodePtr ret, cur, insert;
+    ret = trs_copy_one(node, doc, NULL);
+    if (ret == NULL)
+        return NULL;
+    if (node->type != XML_ELEMENT_NODE || node->children == NULL)
+        return ret;
+    /* iterative depth-first walk, as xmlStaticCopyNode */
+    cur = node->children;
+    insert = ret;
+    while (cur != NULL) {
+        xmlNodePtr copy = trs_copy_one(cur, doc, insert);
+        if (copy == NULL)
+            return NULL;
+        if (insert->last == NULL)
+            insert->children = copy;
+        else {
+            copy->prev = insert->last;
+            insert->last->next = copy;
+        }
+        insert->last = copy;
+        if (cur->type == XML_ELEMENT_NODE && cur->children != NULL) {
+            cur = cur->children;
+            insert = copy;
+            continue;
+        }
+        while (1) {
+            if (cur->next != NULL) {
+                cur = cur->next;
+                break;
+            }
+            cur = cur->parent;
+            insert = insert->parent;
+            if (cur == node) {
+                cur = NULL;
+                break;
+            }
+        }
+    }
+    return ret;
+}

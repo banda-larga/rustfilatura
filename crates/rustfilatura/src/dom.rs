@@ -16,27 +16,17 @@ use std::sync::Once;
 static INIT: Once = Once::new();
 
 #[cfg(feature = "mimalloc")]
-unsafe extern "C" fn mi_strdup_shim(s: *const libc::c_char) -> *mut libc::c_char {
-    let len = libc::strlen(s);
-    let p = libmimalloc_sys::mi_malloc(len + 1) as *mut libc::c_char;
-    if !p.is_null() {
-        std::ptr::copy_nonoverlapping(s, p, len + 1);
-    }
-    p
-}
-
 pub fn init() {
     INIT.call_once(|| unsafe {
-        // libxml2 allocations through mimalloc (installed before any libxml2 allocation)
-        #[cfg(feature = "mimalloc")]
-        {
-            x::xmlMemSetup(
-                Some(libmimalloc_sys::mi_free),
-                Some(libmimalloc_sys::mi_malloc),
-                Some(libmimalloc_sys::mi_realloc),
-                Some(mi_strdup_shim),
-            );
-        }
+        crate::xmlalloc::init_mode_from_env();
+        // libxml2 allocations through xmlalloc (installed before any libxml2 allocation)
+        x::xmlMemSetup(
+            Some(crate::xmlalloc::x_free),
+            Some(crate::xmlalloc::x_malloc),
+            Some(crate::xmlalloc::x_realloc),
+            Some(crate::xmlalloc::x_strdup),
+        );
+        x::trs_set_region_check(Some(crate::xmlalloc::region_check));
         x::trs_init()
     });
     thread_local! {
@@ -50,6 +40,9 @@ pub fn init() {
 // ---------------------------------------------------------------------------
 
 pub struct Arena {
+    /// libxml2 memory comes from the thread's bump region (fast mode): nothing is freed
+    /// individually, the region is reset when the outermost scope ends
+    bump: bool,
     dict: *mut x::xmlDict,
     docs: RefCell<Vec<*mut x::xmlDoc>>,
     orphans: RefCell<Vec<*mut x::xmlNode>>,
@@ -57,9 +50,12 @@ pub struct Arena {
 
 impl Arena {
     fn new() -> Self {
+        // libxml2's per-thread state is set up by init(), before the scope starts, so that it
+        // never lives in the bump region
         init();
+        let bump = crate::xmlalloc::enter_scope();
         let dict = unsafe { x::xmlDictCreate() };
-        Arena { dict, docs: RefCell::new(Vec::new()), orphans: RefCell::new(Vec::new()) }
+        Arena { bump, dict, docs: RefCell::new(Vec::new()), orphans: RefCell::new(Vec::new()) }
     }
 
     pub fn dict(&self) -> *mut x::xmlDict {
@@ -142,19 +138,25 @@ fn freer() -> Option<&'static std::sync::mpsc::SyncSender<FreeJob>> {
 
 impl Drop for Arena {
     fn drop(&mut self) {
-        let job = FreeJob {
-            orphans: std::mem::take(&mut *self.orphans.borrow_mut()).into_iter().map(|p| p as usize).collect(),
-            docs: std::mem::take(&mut *self.docs.borrow_mut()).into_iter().map(|p| p as usize).collect(),
-            dict: self.dict as usize,
-        };
-        let job = match freer() {
-            Some(tx) => match tx.try_send(job) {
-                Ok(()) => return,
-                Err(std::sync::mpsc::TrySendError::Full(j)) | Err(std::sync::mpsc::TrySendError::Disconnected(j)) => j,
-            },
-            None => job,
-        };
-        unsafe { free_job(job) };
+        if !self.bump {
+            let job = FreeJob {
+                orphans: std::mem::take(&mut *self.orphans.borrow_mut()).into_iter().map(|p| p as usize).collect(),
+                docs: std::mem::take(&mut *self.docs.borrow_mut()).into_iter().map(|p| p as usize).collect(),
+                dict: self.dict as usize,
+            };
+            let job = match freer() {
+                Some(tx) => match tx.try_send(job) {
+                    Ok(()) => None,
+                    Err(std::sync::mpsc::TrySendError::Full(j)) | Err(std::sync::mpsc::TrySendError::Disconnected(j)) => Some(j),
+                },
+                None => Some(job),
+            };
+            if let Some(job) = job {
+                unsafe { free_job(job) };
+            }
+        }
+        // the outermost bump scope resets the region here: every tree of the extraction goes at once
+        crate::xmlalloc::leave_scope();
     }
 }
 
@@ -197,6 +199,8 @@ pub fn with_arena<R>(f: impl FnOnce(&Arena) -> R) -> R {
     })
 }
 
+static CHECK_COPY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("RUSTFILATURA_CHECK_COPY").is_some());
+
 /// Position in the current arena's allocation log (see `release_since`).
 #[derive(Clone, Copy, Debug)]
 pub struct ArenaMark {
@@ -217,6 +221,10 @@ pub fn arena_mark() -> ArenaMark {
 /// they are not affected. This mirrors Python freeing intermediate trees once unreferenced.
 pub fn release_since(mark: ArenaMark, keep: &[Node]) {
     with_arena(|a| unsafe {
+        if a.bump {
+            // fast mode: frees are no-ops, the region is reset at the end of the extraction
+            return;
+        }
         let kept: Vec<*mut x::xmlDoc> = keep.iter().map(|n| (*n.0).doc).collect();
         let mut docs = a.docs.borrow_mut();
         let released: Vec<*mut x::xmlDoc> = docs[mark.docs..].iter().copied().filter(|d| !kept.contains(d)).collect();
@@ -562,7 +570,6 @@ impl Node {
         }
     }
 
-    #[inline]
     #[inline]
     pub fn has_tag(&self, t: &str) -> bool {
         unsafe { (*self.0).type_ == x::XML_ELEMENT_NODE && cstr_eq((*self.0).name as *const u8, t) }
@@ -1353,7 +1360,20 @@ impl Node {
                 a.adopt_dict(result);
                 a.register_doc(result);
             });
-            let c_node = x::xmlDocCopyNode(self.0, result, 1);
+            // fast mode: direct copy sharing the interned names (see trs_fast_copy)
+            let fast = if (*self.0).type_ == x::XML_ELEMENT_NODE && crate::xmlalloc::bump_active() {
+                x::trs_fast_copy(self.0, result)
+            } else {
+                ptr::null_mut()
+            };
+            let c_node = if fast.is_null() { x::xmlDocCopyNode(self.0, result, 1) } else { fast };
+            if !fast.is_null() && *CHECK_COPY {
+                let reference = x::xmlDocCopyNode(self.0, result, 1);
+                let a = Node(fast).tostring(Method::Xml, None, false, false);
+                let b = Node(reference).tostring(Method::Xml, None, false, false);
+                assert_eq!(a, b, "trs_fast_copy differs from xmlDocCopyNode");
+                assert_eq!(Node(fast).empty_text_marks(), Node(reference).empty_text_marks(), "trs_fast_copy text nodes");
+            }
             x::xmlDocSetRootElement(result, c_node);
             copy_tail((*self.0).next, c_node);
             // root element (comments/PIs are not copied as roots by trafilatura)

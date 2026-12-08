@@ -1,6 +1,6 @@
 # rustfilatura
 
-**[trafilatura](https://github.com/adbar/trafilatura) 2.4.0, reimplemented in Rust: the same output, the same Python API, 3–5× faster on one core and ~20× with all cores.**
+**[trafilatura](https://github.com/adbar/trafilatura) 2.4.0, reimplemented in Rust: the same output, the same Python API, ~4× faster on one core and ~28× with all cores.**
 
 rustfilatura is not "inspired by" trafilatura: it reproduces it. Every rule, XPath expression, regular expression, heuristic and
 threshold is ported, together with the parts of its dependencies that decide the output (lxml/libxml2 tree semantics,
@@ -33,23 +33,23 @@ extraction time, Apple M-series, Python 3.12.
 | System | Mode | Precision | Recall | Accuracy | F1 | Time (1 thread) | Identical output |
 |---|---|---|---|---|---|---|---|
 | trafilatura 2.4.0 (Python) | fallback | 0.908 | 0.948 | 0.926 | 0.928 | 11.27 s | (reference) |
-| **rustfilatura** | fallback | **0.908** | **0.948** | **0.926** | **0.928** | **3.18 s** | **990/990** vs 2.4.0 |
+| **rustfilatura** | fallback | **0.908** | **0.948** | **0.926** | **0.928** | **2.70 s** | **990/990** vs 2.4.0 |
 | trafilatura-rs (PyPI, Hexay) | fallback | 0.907 | 0.946 | 0.925 | 0.926 | 2.49 s | 980/990 vs 2.3.1 |
 | trafilatura 2.3.1 (Python) | fallback | 0.907 | 0.946 | 0.925 | 0.926 | 15.48 s | (reference) |
 | crate `trafilatura` (nchapman/trafilatura-rs) | fallback | 0.897 | 0.936 | 0.914 | 0.916 | 8.57 s | 3/990 vs 2.4.0 |
 | crate `rs-trafilatura` | default | 0.850 | 0.936 | 0.886 | 0.891 | 13.40 s | 2/990 vs 2.4.0 |
 | trafilatura 2.4.0 (Python) | fast | 0.908 | 0.936 | 0.921 | 0.922 | 9.00 s | (reference) |
-| **rustfilatura** | fast | **0.908** | **0.936** | **0.921** | **0.922** | **2.38 s** | **990/990** vs 2.4.0 |
+| **rustfilatura** | fast | **0.908** | **0.936** | **0.921** | **0.922** | **2.08 s** | **990/990** vs 2.4.0 |
 | trafilatura-rs (PyPI, Hexay) | fast | 0.907 | 0.934 | 0.919 | 0.920 | 1.89 s | 990/990 vs 2.3.1 |
 | crate `trafilatura` (nchapman/trafilatura-rs) | fast | 0.903 | 0.920 | 0.911 | 0.911 | 5.19 s | 7/990 vs 2.4.0 |
 
-rustfilatura `extract_many` (all 10 cores, fallback): **0.54 s** for the 990 pages (21× trafilatura).
+rustfilatura `extract_many` (all 10 cores, fallback): **0.40 s** for the 990 pages (28× trafilatura).
 
 How the other ports compare:
 
 - **trafilatura-rs on PyPI** ([Hexay/trafilatura-rs](https://github.com/Hexay/trafilatura-rs)) is a close
   reproduction of trafilatura **2.3.1** (and 1.11): its quality is that of trafilatura 2.3.1, and its single-thread
-  extraction is ~20% faster than rustfilatura's. It covers the extraction functions (`extract`, `bare_extraction`,
+  extraction is ~8–10% faster than rustfilatura's (it runs 2.3.1's pipeline, not 2.4.0's). It covers the extraction functions (`extract`, `bare_extraction`,
   `baseline`, `html2txt`, `extract_metadata`, `find_date`) and runs them in Rust only next to the trafilatura/lxml
   versions it reproduces, falling back to Python trafilatura otherwise (e.g. with trafilatura 2.4.0 installed).
 - **The `trafilatura` crate** ([nchapman/trafilatura-rs](https://github.com/nchapman/trafilatura-rs), a port of
@@ -63,12 +63,13 @@ rustfilatura reproduces the current release (2.4.0) without needing trafilatura 
 
 | | trafilatura 2.4.0 | rustfilatura |
 |---|---|---|
-| `extract()` loop, 1 thread | 12.5 s | 3.4 s |
-| `extract(output_format="json", with_metadata=True)` loop | 21.0 s | 5.9 s |
-| `extract_many()`, 10 threads | — | 0.58 s |
-| small page, per call | 275 µs | 53 µs |
-| peak memory of the largest page (1.6 MB HTML) | +31 MB | +14 MB |
-| peak RSS, whole corpus, sequential (corpus itself: 192 MB) | 334 MB | 281 MB |
+| `extract()` loop, 1 thread | 12.5 s | 2.9 s |
+| `extract(output_format="json", with_metadata=True)` loop | 21.0 s | 5.2 s |
+| `extract_many()`, 10 threads | — | 0.42 s |
+| small page, per call | 275 µs | 47 µs |
+| peak memory of the largest page (1.6 MB HTML) | +31 MB | +13 MB |
+| peak RSS, whole corpus, sequential (corpus itself: 192 MB) | 334 MB | 280 MB |
+| peak RSS, `extract_many()` with 10 threads | — | 495 MB (low-memory mode: 430 MB) |
 
 ### Reproduce
 
@@ -135,6 +136,24 @@ pip install maturin && maturin develop --release
 
 Command line: `rustfilatura -u https://example.org` (same options as `trafilatura`).
 
+## Memory modes
+
+libxml2's memory is managed in one of two ways, switchable at any time (affects extractions started afterwards):
+
+```python
+rustfilatura.set_memory_mode("fast")   # default
+rustfilatura.set_memory_mode("low")    # or RUSTFILATURA_MEMORY=low in the environment
+```
+
+- **fast**: during an extraction every libxml2 allocation is a bump allocation in a per-thread region, frees are no-ops
+  and the whole region is reset when the extraction ends; tree copies share interned names and text. No per-node
+  teardown at all.
+- **low**: regular allocations, intermediate trees released as soon as trafilatura would drop them, finished trees
+  freed on a background thread. ~15–20% slower; lower peak in multi-threaded batches, since no region is kept
+  between pages (each thread's region keeps up to 32 MB for reuse).
+
+Output is identical in both modes.
+
 ## How it works
 
 - `crates/libxml2-sys`: vendored libxml2 2.14 (the parser lxml uses) plus a C shim reproducing lxml's
@@ -145,7 +164,7 @@ Command line: `rustfilatura -u https://example.org` (same options as `trafilatur
 - `crates/rustfilatura-py`: pyo3 bindings and the Python package. The GIL is released during extraction; input
   bytes/str are read in place; trees come back as lxml elements.
 
-Performance work: mimalloc for Rust and libxml2, per-extraction arenas freed on a background thread, DFA-only regex
+Performance work: a bump-region allocator for libxml2 (see Memory modes) and a direct tree copier, mimalloc, DFA-only regex
 paths where captures are not needed, streaming text-length computations, zero-copy inputs. Details in
 [NOTES.md](NOTES.md).
 

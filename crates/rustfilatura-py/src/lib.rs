@@ -708,6 +708,24 @@ fn content_fingerprint(content: &str) -> String {
     rustfilatura::dedup::content_fingerprint(content)
 }
 
+/// set_memory_mode("fast" | "low"): libxml2 memory strategy for extractions started afterwards
+#[pyfunction]
+fn set_memory_mode(mode: &str) -> PyResult<()> {
+    match mode {
+        "fast" => rustfilatura::xmlalloc::set_low_memory(false),
+        "low" => rustfilatura::xmlalloc::set_low_memory(true),
+        other => return Err(PyValueError::new_err(format!("memory mode must be 'fast' or 'low', not {:?}", other))),
+    }
+    Ok(())
+}
+
+/// get_memory_mode() -> "fast" | "low"
+#[pyfunction]
+fn get_memory_mode() -> &'static str {
+    rustfilatura::dom::init();
+    if rustfilatura::xmlalloc::low_memory() { "low" } else { "fast" }
+}
+
 /// courlan.fix_relative_urls(baseurl, url)
 #[pyfunction]
 fn fix_relative_urls(py: Python<'_>, baseurl: &str, url: &str) -> PyResult<String> {
@@ -730,6 +748,8 @@ fn _rustfilatura(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(handle_compressed_file, m)?)?;
     m.add_function(wrap_pyfunction!(content_fingerprint, m)?)?;
     m.add_function(wrap_pyfunction!(fix_relative_urls, m)?)?;
+    m.add_function(wrap_pyfunction!(set_memory_mode, m)?)?;
+    m.add_function(wrap_pyfunction!(get_memory_mode, m)?)?;
     net::register(m)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     // the trafilatura release whose behaviour is reproduced
