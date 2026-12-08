@@ -52,7 +52,16 @@ def check(label, a, b):
     global CHECKS
     CHECKS += 1
     if not same(a, b):
-        FAILURES.append(f"{label}: trafilatura={a!r:.200} rustfilatura={b!r:.200}")
+        detail = ""
+        trees = [(x, y) for x, y in (zip(a, b) if isinstance(a, tuple) and isinstance(b, tuple) else [(a, b)])
+                 if isinstance(x, etree._Element) and isinstance(y, etree._Element)]
+        for x, y in trees:
+            sx, sy = etree.tostring(x), etree.tostring(y)
+            if sx != sy:
+                i = next((i for i, (c, d) in enumerate(zip(sx, sy)) if c != d), min(len(sx), len(sy)))
+                detail = f"\n   first difference at {i}:\n   trafilatura: {sx[max(0, i - 80):i + 120]!r}\n   rustfilatura: {sy[max(0, i - 80):i + 120]!r}"
+                break
+        FAILURES.append(f"{label}: trafilatura={a!r:.200} rustfilatura={b!r:.200}{detail}")
 
 
 def call(f, *args, **kwargs):
