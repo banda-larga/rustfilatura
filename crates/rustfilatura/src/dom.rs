@@ -427,7 +427,34 @@ pub fn is_valid_xml_str(s: &str) -> bool {
     true
 }
 
+/// lxml's `_utf8(s)` on a str with lone surrogates (carried as private-use characters): the
+/// UTF-8 encoding fails first, with the run of consecutive surrogates
+fn check_surrogates(s: &str) -> Result<()> {
+    if !s.chars().any(crate::json::is_surrogate_char) {
+        return Ok(());
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let start = chars.iter().position(|c| crate::json::is_surrogate_char(*c)).unwrap();
+    let mut end = start;
+    while end < chars.len() && crate::json::is_surrogate_char(chars[end]) {
+        end += 1;
+    }
+    Err(Error::new(crate::errors::ErrorKind::UnicodeEncode, format!("{}\0{}\0{}", start, end, s)))
+}
+
+/// lxml's checks on a string set as text, tail or attribute value: encodable, XML compatible
+pub fn check_xml_str(s: &str) -> Result<()> {
+    check_surrogates(s)?;
+    if !is_valid_xml_str(s) {
+        return Err(Error::value(
+            "All strings must be XML compatible: Unicode or ASCII, no NULL bytes or control characters",
+        ));
+    }
+    Ok(())
+}
+
 fn utf8_cstring(s: &str) -> Result<CString> {
+    check_surrogates(s)?;
     if !is_valid_xml_str(s) {
         return Err(Error::value(
             "All strings must be XML compatible: Unicode or ASCII, no NULL bytes or control characters",
@@ -637,6 +664,21 @@ impl Node {
     #[inline]
     pub fn is_comment(self) -> bool {
         self.node_type() == x::XML_COMMENT_NODE
+    }
+
+    #[inline]
+    pub fn is_pi(self) -> bool {
+        self.node_type() == x::XML_PI_NODE
+    }
+
+    /// libxml2 node name of any node kind (PI target, entity name, element local name)
+    pub fn node_name(self) -> String {
+        unsafe {
+            if (*self.0).name.is_null() {
+                return String::new();
+            }
+            CStr::from_ptr((*self.0).name as *const c_char).to_string_lossy().into_owned()
+        }
     }
 
     /// Tag name as bytes (elements only; empty for other node types).
@@ -855,11 +897,7 @@ impl Node {
             }
             // validate before removing anything (lxml encodes before _setNodeText)
             if let Some(v) = value {
-                if !is_valid_xml_str(v) {
-                    return Err(Error::value(
-                        "All strings must be XML compatible: Unicode or ASCII, no NULL bytes or control characters",
-                    ));
-                }
+                check_xml_str(v)?;
             }
             Self::remove_text((*self.0).children);
             let v = match value {
@@ -887,11 +925,7 @@ impl Node {
                 return Ok(());
             }
             if let Some(v) = value {
-                if !is_valid_xml_str(v) {
-                    return Err(Error::value(
-                        "All strings must be XML compatible: Unicode or ASCII, no NULL bytes or control characters",
-                    ));
-                }
+                check_xml_str(v)?;
             }
             Self::remove_text((*self.0).next);
             let v = match value {
@@ -1998,6 +2032,12 @@ unsafe fn link_last(parent: *mut x::xmlNode, node: *mut x::xmlNode) {
 /// Build an HTML document reproducing a tree node by node (used to import lxml trees):
 /// returns the root element.
 pub fn build_html_tree(nodes: &[FlatNode]) -> Result<Node> {
+    build_html_tree_nodes(nodes).map(|(root, _)| root)
+}
+
+/// build_html_tree, also returning the node built for each entry (in input order), so that a
+/// call can operate on a given element of the rebuilt document
+pub fn build_html_tree_nodes(nodes: &[FlatNode]) -> Result<(Node, Vec<Node>)> {
     let cstr = |s: &str| CString::new(s).map_err(|_| Error::value("All strings must be XML compatible: Unicode or ASCII, no NULL bytes or control characters"));
     unsafe {
         let doc = x::htmlNewDocNoDtD(ptr::null(), ptr::null());
@@ -2069,7 +2109,7 @@ pub fn build_html_tree(nodes: &[FlatNode]) -> Result<Node> {
         if root.is_null() {
             return Err(Error::value("no root element"));
         }
-        Ok(Node(root))
+        Ok((Node(root), ptrs.into_iter().map(Node).collect()))
     }
 }
 

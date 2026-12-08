@@ -158,12 +158,12 @@ pub fn sitemap_search(
 
 #[pyfunction]
 #[pyo3(signature = (content, url, target_lang=None, external=false))]
-pub fn parse_sitemap(py: Python<'_>, content: String, url: String, target_lang: Option<String>, external: bool) -> Vec<String> {
+pub fn parse_sitemap(py: Python<'_>, content: crate::PyStr, url: String, target_lang: Option<String>, external: bool) -> Vec<String> {
     py.allow_threads(|| rustfilatura::sitemaps::parse_sitemap(&content, &url, target_lang.as_deref(), external))
 }
 
 #[pyfunction]
-pub fn is_plausible_sitemap(url: &str, contents: Option<String>) -> bool {
+pub fn is_plausible_sitemap(url: &str, contents: Option<crate::PyStr>) -> bool {
     rustfilatura::sitemaps::is_plausible_sitemap(url, contents.as_deref())
 }
 
@@ -263,10 +263,80 @@ pub fn focused_crawler(
 #[derive(Clone)]
 pub struct PyCrawlParameters {
     pub inner: rustfilatura::spider::CrawlParameters,
+    /// prune_xpath was given as a single string (trafilatura keeps the value as given)
+    pub prune_is_str: bool,
 }
 
 #[pymethods]
 impl PyCrawlParameters {
+    /// CrawlParameters(start, lang=None, rules=None, prune_xpath=None, config=DEFAULT_CONFIG, blacklist=None);
+    /// without rules, robots.txt is fetched (as in trafilatura)
+    #[new]
+    #[pyo3(signature = (start, lang=None, rules=None, prune_xpath=None, config=None, blacklist=None))]
+    fn new(
+        py: Python<'_>,
+        start: String,
+        lang: Option<String>,
+        rules: Option<&Bound<'_, PyAny>>,
+        prune_xpath: Option<&Bound<'_, PyAny>>,
+        config: Option<&Bound<'_, PyAny>>,
+        blacklist: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let helpers = py.import("rustfilatura._net")?;
+        let rules: Option<RulesSpec> = match rules {
+            Some(r) if !r.is_none() => helpers.getattr("rules_spec")?.call1((r,))?.extract()?,
+            _ => None,
+        };
+        let cfg = match config {
+            Some(c) if !c.is_none() => config_from(Some(&helpers.getattr("config_dict")?.call1((c,))?))?,
+            _ => config_from(None)?,
+        };
+        let mut prune_is_str = false;
+        let prune: Option<Vec<String>> = match prune_xpath {
+            Some(p) if !p.is_none() => {
+                if let Ok(s) = p.extract::<String>() {
+                    prune_is_str = true;
+                    Some(vec![s])
+                } else {
+                    Some(p.extract()?)
+                }
+            }
+            _ => None,
+        };
+        let blacklist: Option<Vec<String>> = match blacklist {
+            Some(b) if !b.is_none() => Some(b.try_iter()?.map(|x| x.and_then(|x| x.extract::<String>())).collect::<PyResult<_>>()?),
+            _ => None,
+        };
+        let inner = py
+            .allow_threads(|| {
+                rustfilatura::spider::CrawlParameters::new(&start, lang.as_deref(), rules_from(rules), prune, &cfg, blacklist.as_deref())
+            })
+            .map_err(|e| crate::to_py_err(py, e))?;
+        Ok(PyCrawlParameters { inner, prune_is_str })
+    }
+    /// the robots.txt rules as a RobotFileParser
+    #[getter]
+    fn rules(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let spec = self.inner.rules.as_ref().map(rules_to);
+        Ok(py.import("rustfilatura._net")?.getattr("rules_from_spec")?.call1((spec,))?.unbind())
+    }
+    /// the configuration as a ConfigParser
+    #[getter]
+    fn config(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let parser = py.import("configparser")?.getattr("ConfigParser")?.call0()?;
+        let d = PyDict::new(py);
+        for (section, items) in &self.inner.config.sections {
+            let inner = PyDict::new(py);
+            let mut keys: Vec<&String> = items.keys().collect();
+            keys.sort();
+            for k in keys {
+                inner.set_item(k, &items[k])?;
+            }
+            d.set_item(section, inner)?;
+        }
+        parser.call_method1("read_dict", (d,))?;
+        Ok(parser.unbind())
+    }
     #[getter]
     fn start(&self) -> String {
         self.inner.start.clone()
@@ -304,8 +374,12 @@ impl PyCrawlParameters {
         self.inner.is_on = v;
     }
     #[getter]
-    fn prune_xpath(&self) -> Option<Vec<String>> {
-        self.inner.prune_xpath.clone()
+    fn prune_xpath(&self, py: Python<'_>) -> PyResult<PyObject> {
+        Ok(match &self.inner.prune_xpath {
+            None => py.None(),
+            Some(v) if self.prune_is_str && v.len() == 1 => v[0].clone().into_pyobject(py)?.into_any().unbind(),
+            Some(v) => v.clone().into_pyobject(py)?.into_any().unbind(),
+        })
     }
     #[getter]
     fn blacklist(&self) -> std::collections::HashSet<String> {
@@ -354,7 +428,7 @@ pub fn init_crawl(
     py.allow_threads(|| {
         rustfilatura::spider::init_crawl(&store, &start, lang.as_deref(), rules, todo.as_deref(), known.as_deref(), prune_xpath, &cfg, blacklist.as_deref())
     })
-    .map(|inner| PyCrawlParameters { inner })
+    .map(|inner| PyCrawlParameters { inner, prune_is_str: false })
     .map_err(|e| crate::to_py_err(py, e))
 }
 
@@ -363,8 +437,9 @@ pub fn init_crawl(
 #[pyo3(signature = (store, params, initial=false))]
 pub fn crawl_page(py: Python<'_>, store: PyRef<'_, PyUrlStore>, params: PyCrawlParameters, initial: bool) -> PyResult<PyCrawlParameters> {
     let store = store.inner.clone();
+    let prune_is_str = params.prune_is_str;
     py.allow_threads(|| rustfilatura::spider::crawl_page(&store, params.inner, initial))
-        .map(|inner| PyCrawlParameters { inner })
+        .map(|inner| PyCrawlParameters { inner, prune_is_str })
         .map_err(|e| crate::to_py_err(py, e))
 }
 
@@ -535,6 +610,14 @@ impl PyUrlStore {
     fn _url_lines(&self) -> Vec<String> {
         self.s().url_lines()
     }
+    #[allow(clippy::type_complexity)]
+    fn _domain_entries(&self) -> Vec<(String, i64, usize, Option<RulesSpec>, u8, Option<i64>, usize, Vec<(String, bool)>)> {
+        self.s()
+            .domain_entries()
+            .into_iter()
+            .map(|(d, c, cur, rules, st, ts, total, tuples)| (d, c, cur, rules.as_ref().map(rules_to), st, ts, total, tuples))
+            .collect()
+    }
 }
 
 /// spider.URL_STORE (shared with the native crawler)
@@ -564,6 +647,29 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(redirection_test, m)?)?;
     m.add_function(wrap_pyfunction!(find_feed_urls, m)?)?;
     m.add_function(wrap_pyfunction!(feeds_extract_links, m)?)?;
+    m.add_function(wrap_pyfunction!(feeds_is_potential_feed, m)?)?;
+    m.add_function(wrap_pyfunction!(feeds_has_rss_root, m)?)?;
+    m.add_function(wrap_pyfunction!(feeds_handle_link_list, m)?)?;
+    m.add_function(wrap_pyfunction!(feeds_find_links, m)?)?;
+    m.add_function(wrap_pyfunction!(feeds_probe_gnews, m)?)?;
+    m.add_function(wrap_pyfunction!(feeds_constants, m)?)?;
+    m.add_function(wrap_pyfunction!(spider_refresh_detection, m)?)?;
+    m.add_function(wrap_pyfunction!(spider_probe_alternative_homepage, m)?)?;
+    m.add_function(wrap_pyfunction!(spider_is_disallowed_by_robots, m)?)?;
+    m.add_function(wrap_pyfunction!(spider_is_still_navigation, m)?)?;
+    m.add_function(wrap_pyfunction!(spider_process_links, m)?)?;
+    m.add_function(wrap_pyfunction!(spider_constants, m)?)?;
+    m.add_function(wrap_pyfunction!(sitemaps_run, m)?)?;
+    m.add_function(wrap_pyfunction!(sitemaps_lang_candidates, m)?)?;
+    m.add_function(wrap_pyfunction!(sitemaps_constants, m)?)?;
+    m.add_function(wrap_pyfunction!(downloads_ssrf_active, m)?)?;
+    m.add_function(wrap_pyfunction!(downloads_normalize_ip, m)?)?;
+    m.add_function(wrap_pyfunction!(downloads_vet_peer, m)?)?;
+    m.add_function(wrap_pyfunction!(downloads_determine_headers, m)?)?;
+    m.add_function(wrap_pyfunction!(downloads_send_urllib_request, m)?)?;
+    m.add_function(wrap_pyfunction!(downloads_urllib3_is_live_page, m)?)?;
+    m.add_function(wrap_pyfunction!(downloads_parse_curl_headers, m)?)?;
+    m.add_function(wrap_pyfunction!(downloads_constants, m)?)?;
     m.add_function(wrap_pyfunction!(feeds_determine_feed, m)?)?;
     m.add_function(wrap_pyfunction!(sitemap_search, m)?)?;
     m.add_function(wrap_pyfunction!(parse_sitemap, m)?)?;
@@ -578,4 +684,298 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(get_rules, m)?)?;
     m.add_function(wrap_pyfunction!(spider_url_store, m)?)?;
     Ok(())
+}
+
+// --- feeds internals --------------------------------------------------------------------------------
+
+fn feed_params(base: &str, domain: &str, reference: &str, external: bool, target_lang: Option<&str>) -> rustfilatura::feeds::FeedParameters {
+    rustfilatura::feeds::FeedParameters::new(base, domain, reference, external, target_lang)
+}
+
+#[pyfunction]
+pub fn feeds_is_potential_feed(feed_string: String) -> bool {
+    rustfilatura::feeds::is_potential_feed(&feed_string)
+}
+
+#[pyfunction]
+pub fn feeds_has_rss_root(feed_string: String) -> bool {
+    rustfilatura::feeds::has_rss_root(&feed_string)
+}
+
+#[pyfunction]
+#[pyo3(signature = (linklist, base, domain, reference, external=false, target_lang=None))]
+pub fn feeds_handle_link_list(linklist: Vec<String>, base: String, domain: String, reference: String, external: bool, target_lang: Option<String>) -> Vec<String> {
+    rustfilatura::feeds::handle_link_list(&linklist, &feed_params(&base, &domain, &reference, external, target_lang.as_deref()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (feed_string, base, domain, reference, external=false, target_lang=None))]
+pub fn feeds_find_links(feed_string: String, base: String, domain: String, reference: String, external: bool, target_lang: Option<String>) -> Vec<String> {
+    rustfilatura::feeds::find_links(&feed_string, &feed_params(&base, &domain, &reference, external, target_lang.as_deref()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (base, domain, reference, external, target_lang, urlfilter, config=None))]
+#[allow(clippy::too_many_arguments)]
+pub fn feeds_probe_gnews(
+    py: Python<'_>,
+    base: String,
+    domain: String,
+    reference: String,
+    external: bool,
+    target_lang: Option<String>,
+    urlfilter: Option<String>,
+    config: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Vec<String>> {
+    let cfg = config_from(config)?;
+    let params = feed_params(&base, &domain, &reference, external, target_lang.as_deref());
+    Ok(py.allow_threads(|| rustfilatura::feeds::probe_gnews(&params, urlfilter.as_deref(), &cfg)))
+}
+
+fn re_spec<'py>(py: Python<'py>, r: &rustfilatura::pyre::Regex) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
+    pyo3::types::PyTuple::new(py, [("re").into_pyobject(py)?.into_any(), r.pattern.as_str().into_pyobject(py)?.into_any(), (r.flags() & 0xff).into_pyobject(py)?.into_any()])
+}
+
+#[pyfunction]
+pub fn feeds_constants(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    use rustfilatura::feeds as f;
+    let d = PyDict::new(py);
+    d.set_item("FEED_TYPES", ("set", f::FEED_TYPES.to_vec()))?;
+    for (name, r) in [
+        ("FEED_OPENING", &*f::FEED_OPENING),
+        ("CHAR_REF", &*f::CHAR_REF),
+        ("RSS_ROOT", &*f::RSS_ROOT),
+        ("FEED_ITEM", &*f::FEED_ITEM),
+        ("LINK_ATTRS", &*f::LINK_ATTRS),
+        ("LINK_ATTRIBUTES", &*f::LINK_ATTRIBUTES),
+        ("LINK_ELEMENTS", &*f::LINK_ELEMENTS),
+        ("BLACKLIST", &*f::BLACKLIST),
+        ("LINK_VALIDATION_RE", &*f::LINK_VALIDATION_RE),
+    ] {
+        d.set_item(name, re_spec(py, r)?)?;
+    }
+    Ok(d)
+}
+
+// --- spider internals -------------------------------------------------------------------------------
+
+#[pyfunction]
+#[pyo3(signature = (htmlstring, homepage, config=None, rules=None, crawl_delay=0.0))]
+pub fn spider_refresh_detection(
+    py: Python<'_>,
+    htmlstring: String,
+    homepage: String,
+    config: Option<&Bound<'_, PyAny>>,
+    rules: Option<RulesSpec>,
+    crawl_delay: f64,
+) -> PyResult<(Option<String>, Option<String>)> {
+    let cfg = config_from(config)?;
+    let rules = rules_from(rules);
+    Ok(py.allow_threads(|| rustfilatura::spider::refresh_detection(&htmlstring, &homepage, &cfg, rules.as_ref(), crawl_delay)))
+}
+
+#[pyfunction]
+#[pyo3(signature = (homepage, config=None, rules=None, crawl_delay=0.0))]
+pub fn spider_probe_alternative_homepage(
+    py: Python<'_>,
+    homepage: String,
+    config: Option<&Bound<'_, PyAny>>,
+    rules: Option<RulesSpec>,
+    crawl_delay: f64,
+) -> PyResult<(Option<String>, Option<String>, Option<String>)> {
+    let cfg = config_from(config)?;
+    let rules = rules_from(rules);
+    Ok(py.allow_threads(|| rustfilatura::spider::probe_alternative_homepage(&homepage, &cfg, rules.as_ref(), crawl_delay)))
+}
+
+#[pyfunction]
+#[pyo3(signature = (rules, reference, url))]
+pub fn spider_is_disallowed_by_robots(rules: Option<RulesSpec>, reference: String, url: String) -> bool {
+    rustfilatura::spider::is_disallowed_by_robots(rules_from(rules).as_ref(), &reference, &url)
+}
+
+#[pyfunction]
+pub fn spider_is_still_navigation(todo: Vec<String>) -> bool {
+    rustfilatura::spider::is_still_navigation(&todo)
+}
+
+#[pyfunction]
+#[pyo3(signature = (store, htmlstring, params, url=None))]
+pub fn spider_process_links(
+    py: Python<'_>,
+    store: PyRef<'_, PyUrlStore>,
+    htmlstring: String,
+    params: PyRef<'_, PyCrawlParameters>,
+    url: Option<String>,
+) -> PyResult<()> {
+    let store = store.inner.clone();
+    let p = params.inner.clone();
+    py.allow_threads(|| rustfilatura::spider::process_links(&store, &htmlstring, &p, url.as_deref())).map_err(|e| crate::to_py_err(py, e))
+}
+
+#[pyfunction]
+pub fn spider_constants(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("REFRESH_CONTENT_REGEX", re_spec(py, &rustfilatura::spider::REFRESH_CONTENT_REGEX)?)?;
+    Ok(d)
+}
+
+// --- sitemaps internals -----------------------------------------------------------------------------
+
+/// (base_url, domain, sitemap_urls, target_lang, external, config, content, current_url, seen, urls)
+type SitemapState = (String, String, Vec<String>, Option<String>, bool, Option<Py<PyAny>>, crate::PyStr, String, Vec<String>, Vec<String>);
+
+fn sitemap_in(py: Python<'_>, st: &SitemapState) -> PyResult<rustfilatura::sitemaps::SitemapObject> {
+    let cfg = config_from(st.5.as_ref().map(|c| c.bind(py)))?;
+    let mut s = rustfilatura::sitemaps::SitemapObject::new(&st.0, &st.1, st.2.clone(), st.3.as_deref(), st.4, cfg);
+    s.content = st.6 .0.clone();
+    s.current_url = st.7.clone();
+    s.seen = st.8.iter().cloned().collect();
+    s.urls = st.9.clone();
+    Ok(s)
+}
+
+/// SitemapObject.<method>(*args) on the given state: (result, content, current_url, seen, sitemap_urls, urls)
+#[pyfunction]
+#[pyo3(signature = (state, method, link=None, is_sitemap=None))]
+#[allow(clippy::type_complexity)]
+pub fn sitemaps_run(
+    py: Python<'_>,
+    state: SitemapState,
+    method: &str,
+    link: Option<String>,
+    is_sitemap: Option<bool>,
+) -> PyResult<(bool, PyObject, String, Vec<String>, Vec<String>, Vec<String>, bool)> {
+    let mut s = sitemap_in(py, &state)?;
+    let method = method.to_string();
+    let result = py.allow_threads(|| match method.as_str() {
+        "fetch" => {
+            s.fetch();
+            Ok(false)
+        }
+        "handle_link" => Ok(s.handle_link(link.as_deref().unwrap_or(""), is_sitemap)),
+        "extract_sitemap_links" => {
+            s.extract_sitemap_links();
+            Ok(false)
+        }
+        "process" => {
+            s.process();
+            Ok(false)
+        }
+        other => Err(other.to_string()),
+    });
+    let result = result.map_err(|m| pyo3::exceptions::PyValueError::new_err(format!("unknown method {}", m)))?;
+    let mut seen: Vec<String> = s.seen.into_iter().collect();
+    seen.sort();
+    let content = crate::str_to_py(py, &s.content)?.unbind();
+    Ok((result, content, s.current_url, seen, s.sitemap_urls, s.urls, s.encode_error))
+}
+
+/// SitemapObject.lang_candidates(entry, location) with the entry serialized as XML
+#[pyfunction]
+#[pyo3(signature = (target_lang, entry_xml, location))]
+pub fn sitemaps_lang_candidates(target_lang: Option<String>, entry_xml: Vec<u8>, location: String) -> Vec<String> {
+    let _scope = rustfilatura::dom::ArenaScope::new();
+    let s = rustfilatura::sitemaps::SitemapObject::new("", "", vec![], target_lang.as_deref(), false, rustfilatura::settings::Config::default());
+    match rustfilatura::dom::parse_xml_recover(&entry_xml) {
+        Some(entry) => s.lang_candidates(entry, &location),
+        None => s.lang_candidates_none(&location),
+    }
+}
+
+#[pyfunction]
+pub fn sitemaps_constants(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    use rustfilatura::sitemaps as sm;
+    let d = PyDict::new(py);
+    for (name, r) in [
+        ("SITEMAP_NAMESPACE_REGEX", &*sm::SITEMAP_NAMESPACE_REGEX),
+        ("SCHEME_AND_WWW", &*sm::SCHEME_AND_WWW),
+        ("WHITELISTED_PLATFORMS", &*sm::WHITELISTED_PLATFORMS),
+        ("SITEMAP_FORMAT", &*sm::SITEMAP_FORMAT),
+        ("DETECT_SITEMAP_LINK", &*sm::DETECT_SITEMAP_LINK),
+        ("DETECT_LINKS", &*sm::DETECT_LINKS),
+        ("HTML_START", &*sm::HTML_START),
+        ("SCRUB_REGEX", &*sm::SCRUB_REGEX),
+        ("POTENTIAL_SITEMAP", &*sm::POTENTIAL_SITEMAP),
+    ] {
+        d.set_item(name, re_spec(py, r)?)?;
+    }
+    d.set_item("LEADING_SPACE", ("value", sm::LEADING_SPACE))?;
+    d.set_item("SITEMAP_NAMESPACE", ("value", sm::SITEMAP_NAMESPACE))?;
+    d.set_item("XHTML_NAMESPACE", ("value", sm::XHTML_NAMESPACE))?;
+    d.set_item("GUESSES", ("list", sm::GUESSES.to_vec()))?;
+    d.set_item("MAX_SITEMAP_SIZE", ("value", sm::MAX_SITEMAP_SIZE))?;
+    Ok(d)
+}
+
+// --- downloads internals ----------------------------------------------------------------------------
+
+#[pyfunction]
+#[pyo3(signature = (config=None))]
+pub fn downloads_ssrf_active(config: Option<&Bound<'_, PyAny>>) -> PyResult<bool> {
+    Ok(rustfilatura::downloads::ssrf_active(&config_from(config)?))
+}
+
+#[pyfunction]
+pub fn downloads_normalize_ip(addr: String) -> Option<String> {
+    rustfilatura::downloads::normalize_ip(&addr)
+}
+
+/// None: valid and global; ("invalid", ""): ValueError; ("blocked", message): OSError
+#[pyfunction]
+pub fn downloads_vet_peer(host: String) -> Option<(String, String)> {
+    match rustfilatura::downloads::vet_peer(&host) {
+        None => Some(("invalid".into(), String::new())),
+        Some(Ok(())) => None,
+        Some(Err(msg)) => Some(("blocked".into(), msg)),
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (config=None, url=None))]
+pub fn downloads_determine_headers(config: Option<&Bound<'_, PyAny>>, url: Option<String>) -> PyResult<Vec<(String, String)>> {
+    Ok(rustfilatura::downloads::determine_headers(&config_from(config)?, url.as_deref()))
+}
+
+/// _send_urllib_request: (data, headers, status, url) | None, or ("ssl", message) for an SSL retry
+#[pyfunction]
+#[pyo3(signature = (url, no_ssl, config=None))]
+#[allow(clippy::type_complexity)]
+pub fn downloads_send_urllib_request(
+    py: Python<'_>,
+    url: String,
+    no_ssl: bool,
+    config: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(Option<String>, Option<(PyObject, Vec<(String, String)>, u16, String)>)> {
+    let cfg = config_from(config)?;
+    let res = py.allow_threads(|| rustfilatura::downloads::send_urllib_request_checked(&url, no_ssl, &cfg));
+    Ok(match res {
+        Err(msg) => (Some(msg), None),
+        Ok(None) => (None, None),
+        Ok(Some(r)) => {
+            let data = pyo3::types::PyBytes::new(py, r.data.as_deref().unwrap_or(&[])).into_any().unbind();
+            let headers = r.headers.clone().unwrap_or_default().into_iter().collect();
+            (None, Some((data, headers, r.status, r.url.clone())))
+        }
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (url, config=None))]
+pub fn downloads_urllib3_is_live_page(py: Python<'_>, url: String, config: Option<&Bound<'_, PyAny>>) -> PyResult<bool> {
+    let cfg = config_from(config)?;
+    Ok(py.allow_threads(|| rustfilatura::downloads::is_live_page(&url, &cfg)))
+}
+
+#[pyfunction]
+pub fn downloads_parse_curl_headers(raw: Vec<u8>) -> Vec<(String, String)> {
+    rustfilatura::downloads::parse_curl_headers(&raw)
+}
+
+#[pyfunction]
+pub fn downloads_constants(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("CURL_PROXY_VARS", ("tuple", rustfilatura::downloads::CURL_PROXY_VARS.to_vec()))?;
+    d.set_item("CURL_SSL_ERRORS", ("set", rustfilatura::downloads::CURL_SSL_ERRORS.to_vec()))?;
+    Ok(d)
 }

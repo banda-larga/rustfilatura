@@ -10,5 +10,6 @@ crate-type = ["cdylib"]
 path = "src/lib.rs"
 
 [dependencies]
+indexmap = "2"
 rustfilatura = { path = "../rustfilatura" }
 pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310"] }

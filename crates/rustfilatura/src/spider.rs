@@ -27,7 +27,7 @@ pub const ROBOTS_TXT_URL: &str = "/robots.txt";
 pub const MAX_SEEN_URLS: usize = 10;
 pub const MAX_KNOWN_URLS: usize = 100_000;
 
-static REFRESH_CONTENT_REGEX: LazyLock<Regex> =
+pub static REFRESH_CONTENT_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::with_flags(r"[^;,]*[;,]\s*(?:url\s*=\s*)?(.*)", crate::pyre::I).unwrap());
 static URL_BLACKLIST_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^https?://|/+$").unwrap());
 

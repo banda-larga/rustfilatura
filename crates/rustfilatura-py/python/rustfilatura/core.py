@@ -3,21 +3,149 @@ Extraction configuration and processing functions
 (same signatures and behaviour as trafilatura.core, computed natively).
 """
 
+import json  # noqa: F401
 import logging
+import re  # noqa: F401
 import warnings
 from configparser import ConfigParser
+from copy import copy  # noqa: F401
 from typing import Any
 
+from lxml.etree import Element, XPath, _Element, strip_tags  # noqa: F401
+from lxml.html import HtmlElement
+
 from . import _rustfilatura as _native
-from ._convert import native_input, options_dict, to_document
+from ._convert import (
+    apply_sync,
+    build_constants,
+    flatten_doc,
+    flatten_doc_objects,
+    native_input,
+    options_dict,
+    to_document,
+    tree_from_entries,
+    tree_from_native,
+)
 from .baseline import baseline, html2txt  # noqa: F401
-from .deduplication import LRUCache, content_fingerprint  # noqa: F401
+from .deduplication import LRUCache, content_fingerprint, duplicate_test  # noqa: F401
+from .external import compare_extraction, justext_rescue  # noqa: F401
+from .htmlprocessing import (  # noqa: F401
+    build_html_output,
+    convert_tags,
+    prune_unwanted_nodes,
+    tree_cleaning,
+)
+from .main_extractor import DEFERRED_ATTR, _elem_text, extract_comments, extract_content  # noqa: F401
 from .metadata import extract_metadata  # noqa: F401
-from .settings import DEFAULT_CONFIG, Document, Extractor, use_config
+from .settings import DEFAULT_CONFIG, Document, Extractor, sanitize_source, use_config  # noqa: F401
+from .utils import (  # noqa: F401
+    LANGID_FLAG,
+    HtmlInput,
+    check_html_lang,
+    copy_clean_tree,
+    document_base_url,
+    language_classifier,
+    language_filter,
+    load_html,
+    normalize_unicode,
+)
+from .xml import META_ATTRIBUTES, build_json_output, control_xml_output, delete_element, keeps_empty, xmltocsv, xmltotxt  # noqa: F401
+from .xpaths import (  # noqa: F401
+    RAW_TREE_PRUNE_XPATH,
+    REMOVE_COMMENTS_AND_LISTS_XPATH,
+    REMOVE_COMMENTS_XPATH,
+)
 
 LOGGER = logging.getLogger(__name__)
 
-TXT_FORMATS = {"markdown", "txt"}
+_C = build_constants(_native.core_constants())
+# recall escalation (see trafilatura_sequence, stage 4): retry a short balanced extraction in recall mode
+ESCALATION_MAX_LENGTH: int = _C["ESCALATION_MAX_LENGTH"]  # only consider extractions below this size
+ESCALATION_PAGE_SHARE: float = _C["ESCALATION_PAGE_SHARE"]  # ... covering less than this share of the page text
+ESCALATION_ACCEPT_RATIO: float = _C["ESCALATION_ACCEPT_RATIO"]  # accept the retry if it is this much longer
+ESCALATION_JUSTEXT_RATIO: float = _C["ESCALATION_JUSTEXT_RATIO"]
+TXT_FORMATS: set[str] = _C["TXT_FORMATS"]
+# metadata in YAML-style Markdown headers: values that would be reinterpreted are quoted (GH #814)
+_YAML_RESERVED: frozenset[str] = _C["_YAML_RESERVED"]
+# "@type": "DiscussionForumPosting" or an @type array containing it
+_DISCUSSION_FORUM_POSTING_RE = _C["_DISCUSSION_FORUM_POSTING_RE"]
+del _C
+
+_DOC_FIELDS = (
+    "title", "author", "url", "hostname", "description", "sitename", "date", "categories", "tags",
+    "fingerprint", "id", "license", "comments", "raw_text", "text", "language", "image", "pagetype", "filedate",
+)  # fmt: skip
+
+
+def _yaml_scalar(value: str) -> str:
+    "Render a metadata string as a plain or double-quoted YAML-safe scalar."
+    return _native.core_yaml_scalar(value)
+
+
+def determine_returnstring(document: Document, options: Extractor) -> str:
+    """Convert XML tree to chosen format, clean the result and output it as a string"""
+    fields = {key: getattr(document, key, None) for key in _DOC_FIELDS}
+    trees, objects = [], []
+    for tree in (document.body, document.commentsbody):
+        if tree is None:
+            trees.append(None)
+            objects.append(None)
+        else:
+            flat, idx, objs = flatten_doc_objects(tree)
+            trees.append((flat, idx))
+            objects.append(objs)
+    result, body_sync, comments_sync = _native.core_determine_returnstring(fields, trees[0], trees[1], options_dict(options))
+    for objs, sync in ((objects[0], body_sync), (objects[1], comments_sync)):
+        if objs is not None and sync is not None:
+            apply_sync(objs, sync)
+    return result
+
+
+def _forum_thread_page(tree: HtmlElement) -> bool:
+    """Detect a thread-forum page (schema.org DiscussionForumPosting), where comments are content."""
+    return _native.core_forum_thread_page(*flatten_doc(tree))
+
+
+def _prepare_tree(tree: HtmlElement, options: Extractor, url: str | None) -> HtmlElement:
+    "Clean and convert a copy of the raw tree."
+    flat, idx = flatten_doc(tree)
+    return tree_from_entries(_native.core_prepare_tree(flat, idx, options_dict(options), url))
+
+
+def _extract_and_compare(cleaned_tree: HtmlElement, tree: HtmlElement, options: Extractor) -> tuple[_Element, str]:
+    "Cascade stages 1-2: main extractor, then the external comparison unless in fast mode."
+    cflat, cidx, cobjs = flatten_doc_objects(cleaned_tree)
+    flat, idx, objs = flatten_doc_objects(tree)
+    body, text, csync, sync = _native.core_extract_and_compare(cflat, cidx, flat, idx, options_dict(options))
+    apply_sync(cobjs, csync)
+    apply_sync(objs, sync)
+    return tree_from_native(body), text
+
+
+def _recall_retry(esc_tree: HtmlElement, r_options: Extractor, url: str | None) -> tuple[_Element, str]:
+    """Stage-4 retry: re-run cascade stages 1-2 in recall mode on the escalation input."""
+    flat, idx, objs = flatten_doc_objects(esc_tree)
+    body, text, sync = _native.core_recall_retry(flat, idx, options_dict(r_options), url)
+    apply_sync(objs, sync)
+    return tree_from_native(body), text
+
+
+def trafilatura_sequence(
+    tree: HtmlElement,
+    options: Extractor,
+    url: str | None = None,
+) -> tuple[_Element, str, _Element, str]:
+    """Prepare the raw tree (cleaning, tag conversion, comment handling), then execute the
+    standard cascade of extractors used by Trafilatura (see trafilatura.core.trafilatura_sequence).
+    The input tree is pruned in place, as in trafilatura.
+
+    Internal helper: its signature and 4-tuple return are not a stable API — call
+    ``bare_extraction``/``extract`` instead.
+    """
+    flat, idx, objs = flatten_doc_objects(tree)
+    body, text, cbody, ctext, sync = _native.core_trafilatura_sequence(flat, idx, options_dict(options), url)
+    apply_sync(objs, sync)
+    return tree_from_native(body), text, tree_from_native(cbody), ctext
 
 # keys accepted by htmldate.find_date
 _DATE_KEYS = {

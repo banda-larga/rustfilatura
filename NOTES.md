@@ -297,3 +297,23 @@ Test corpora: `ref/trafilatura/tests/cache` (117 html), `ref/trafilatura/tests/e
   _recall_retry, justext_rescue, trafilatura_sequence); 428 network tests error because their fixture patches
   downloads._send_urllib_request (the native client is covered by tests/ against local servers); 5 test modules
   import private helpers/constants of native modules and cannot be collected.
+
+### 2026-12-08 (cont.) module internals in Rust
+- Every helper and constant of trafilatura 2.4.0's natively-run modules is exposed (135 names): metadata (19 functions,
+  34 constants), baseline (9 + 8), core (7 + 6), feeds (5 + 10), sitemaps (SitemapObject + 10), spider (5 + 1), downloads
+  (the parts that map to the native client), plus courlan/htmldate functions the modules import (`_courlan`,
+  `_htmldate`, backed by the native ports). Constants come from the Rust tables (metadata's meta-name sets, OG
+  properties, typography and META_FIELDS became data the native code reads; regexes export pattern+flags; pattern
+  sources made byte-identical: CLEAN_META_TAGS, DETECT_LINKS).
+- Tree arguments: the whole document of the given element is flattened (absolute XPaths see what lxml sees) and the
+  call runs on the corresponding native node (`dom::build_html_tree_nodes`). In-place changes come back as a sync list
+  (each node's final state by original index; `_convert.apply_sync` patches the lxml tree, surviving nodes keep their
+  identity). New HTML trees come back node by node (`tree_from_entries`): an XML round trip turns xmlns attributes of
+  HTML trees into namespaces; names only the HTML parser accepts (o:p) are created through a fragment parse.
+- SitemapObject: Python class with trafilatura's slots; methods run the native object on its state and update the
+  lists/set in place. CrawlParameters: constructor, rules/config/prune_xpath attributes. UrlStore.urldict snapshot.
+- Found and fixed while comparing with trafilatura's own tests: URL arguments with lone surrogates (now carried like
+  page text); native DOM setters raise UnicodeEncodeError for lone surrogates as lxml does (caught where trafilatura
+  catches ValueError); extract_links(None); is_plausible_sitemap with bytes; surrogates in sitemap content.
+- tools/internals_test.py (in CI): constants, functions, in-place tree effects, crawl store contents, live requests
+  against a local server, courlan/htmldate on every corpus URL; 300 pages: 137,912 checks, 0 failures.

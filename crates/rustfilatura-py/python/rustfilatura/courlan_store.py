@@ -1,11 +1,52 @@
 """courlan.UrlStore backed by the native store."""
 
 import pickle
+from collections import deque
+from datetime import datetime, timedelta
+from enum import Enum
 from typing import Any
 from urllib.robotparser import RobotFileParser
 
 from . import _rustfilatura as _native
 from ._net import rules_from_spec, rules_spec
+
+
+class State(Enum):
+    "Record state information about a domain or host."
+
+    OPEN = 1
+    ALL_VISITED = 2
+    BUSTED = 3
+
+
+class UrlPathTuple:
+    "Class storing information for URL paths relative to a domain/host."
+
+    __slots__ = ("urlpath", "visited")
+
+    def __init__(self, urlpath: str, visited: bool) -> None:
+        self.urlpath: bytes = urlpath.encode("utf-8")
+        self.visited: bool = visited
+
+    def path(self) -> str:
+        "Get the URL path as string."
+        return self.urlpath.decode("utf-8")
+
+
+class DomainEntry:
+    "Class to record host-related information and URL paths."
+
+    __slots__ = ("count", "cursor", "rules", "state", "timestamp", "total", "tuples")
+
+    def __init__(self, state: State = State.OPEN) -> None:
+        self.count: int = 0
+        # all URLs before the cursor are visited
+        self.cursor: int = 0
+        self.rules: RobotFileParser | None = None
+        self.state: State = state
+        self.timestamp: datetime | None = None
+        self.total: int = 0
+        self.tuples: deque[UrlPathTuple] = deque()
 
 
 class UrlStore:
@@ -70,6 +111,20 @@ class UrlStore:
         self._store.reset()
 
     # domains and URLs
+    @property
+    def urldict(self) -> dict[str, DomainEntry]:
+        """The domain entries, as courlan's UrlStore.urldict (a snapshot: changing it does not
+        change the store)."""
+        out: dict[str, DomainEntry] = {}
+        for domain, count, cursor, rules, state, timestamp, total, tuples in self._store._domain_entries():
+            entry = DomainEntry(State(state))
+            entry.count, entry.cursor, entry.total = count, cursor, total
+            entry.rules = rules_from_spec(rules)
+            entry.timestamp = None if timestamp is None else datetime(1970, 1, 1) + timedelta(microseconds=timestamp)
+            entry.tuples = deque(UrlPathTuple(path, visited) for path, visited in tuples)
+            out[domain] = entry
+        return out
+
     def get_known_domains(self) -> list[str]:
         return self._store.get_known_domains()
 

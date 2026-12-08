@@ -3,17 +3,30 @@ Functions dedicated to website navigation and crawling/spidering (native impleme
 """
 
 import logging
+import re  # noqa: F401
 from configparser import ConfigParser
+from time import sleep  # noqa: F401
+from urllib.parse import urljoin, urlsplit  # noqa: F401
 from urllib.robotparser import RobotFileParser
 
+from lxml.etree import XPath, tostring  # noqa: F401
+
 from . import _rustfilatura as _native
+from ._convert import build_constants
+from ._courlan import extract_links, get_base_url, is_navigation_page, is_not_crawlable  # noqa: F401
 from ._net import config_dict, rules_from_spec, rules_spec
+from .baseline import baseline  # noqa: F401
 from .courlan_store import UrlStore
-from .downloads import USER_AGENT  # noqa: F401
+from .downloads import USER_AGENT, fetch_response, fetch_url  # noqa: F401
+from .htmlprocessing import prune_unwanted_nodes  # noqa: F401
 from .settings import DEFAULT_CONFIG
-from .utils import Response
+from .utils import LANGID_FLAG, URL_BLACKLIST_REGEX, Response, decode_file, detectable_languages, load_html  # noqa: F401
 
 LOGGER = logging.getLogger(__name__)
+
+# delay and optional URL in a meta-refresh content value, e.g. "0; url=/new"
+# the separator can be ";" or "," and the "url=" prefix is optional
+REFRESH_CONTENT_REGEX = build_constants(_native.spider_constants())["REFRESH_CONTENT_REGEX"]
 
 # the native crawler's module-level store
 URL_STORE = UrlStore._wrap(_native.spider_url_store())
@@ -21,6 +34,48 @@ URL_STORE = UrlStore._wrap(_native.spider_url_store())
 ROBOTS_TXT_URL = "/robots.txt"
 MAX_SEEN_URLS = 10
 MAX_KNOWN_URLS = 100000
+
+
+def refresh_detection(
+    htmlstring: str,
+    homepage: str,
+    config: ConfigParser = DEFAULT_CONFIG,
+    rules: RobotFileParser | None = None,
+    crawl_delay: float = 0,
+) -> tuple[str | None, str | None]:
+    "Check if there could be a redirection by meta-refresh tag."
+    return _native.spider_refresh_detection(htmlstring, homepage, config_dict(config), rules_spec(rules), crawl_delay)
+
+
+def probe_alternative_homepage(
+    homepage: str,
+    config: ConfigParser = DEFAULT_CONFIG,
+    rules: RobotFileParser | None = None,
+    crawl_delay: float = 0,
+) -> tuple[str | None, str | None, str | None]:
+    "Check if the homepage is redirected and return appropriate values."
+    return _native.spider_probe_alternative_homepage(homepage, config_dict(config), rules_spec(rules), crawl_delay)
+
+
+def is_disallowed_by_robots(rules: RobotFileParser | None, reference: str, url: str) -> bool:
+    "Check robots.txt for a URL on the same site as the reference URL, as can_fetch() ignores the host."
+    return _native.spider_is_disallowed_by_robots(rules_spec(rules), reference, url)
+
+
+def is_still_navigation(todo: list[str]) -> bool:
+    """Probe if there are still navigation URLs in the queue."""
+    return _native.spider_is_still_navigation(list(todo))
+
+
+def process_links(
+    htmlstring: str,
+    params: "CrawlParameters",
+    url: str | None = "",
+) -> None:
+    """Examine the HTML code and process the retrieved internal links.
+    Extract and filter new internal links after an optional language check.
+    Store the links in todo-list while prioritizing the navigation ones."""
+    _native.spider_process_links(_store(), htmlstring, params, url or None)
 
 
 def is_same_site(base_url: str, new_base_url: str) -> bool:

@@ -35,6 +35,9 @@ pub enum ErrorKind {
     Attribute,
     /// RuntimeError / other
     Runtime,
+    /// UnicodeEncodeError('utf-8', string, start, end, 'surrogates not allowed'): a string with
+    /// lone surrogates given to lxml; the message holds "start\0end\0string"
+    UnicodeEncode,
 }
 
 #[derive(Debug, Clone)]
@@ -67,7 +70,7 @@ impl Error {
     }
     /// `except ValueError` semantics (JSONDecodeError, UnicodeError are ValueErrors).
     pub fn is_value_error(&self) -> bool {
-        matches!(self.kind, ErrorKind::Value | ErrorKind::JsonDecode)
+        matches!(self.kind, ErrorKind::Value | ErrorKind::JsonDecode | ErrorKind::UnicodeEncode)
     }
     /// `except (TypeError, ValueError)`
     pub fn is_type_or_value_error(&self) -> bool {

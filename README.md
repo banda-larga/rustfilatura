@@ -115,12 +115,20 @@ trafilatura's own output; rustfilatura's behaviour is fixed to that reference.
 
 Known differences:
 
-- The public API is complete (every name in each module's `__all__`, same signatures), but the internals of the
-  modules that run natively (`core`, `metadata`, `feeds`, `sitemaps`, `spider`, `downloads`, `baseline`) are not
-  exposed as Python objects: their private helpers (e.g. `metadata.extract_title`) and constants (XPath lists,
-  thresholds) are missing, and monkeypatching them has no effect. The settings trafilatura documents as
-  user-modifiable are honored: config files and `Extractor` options, and in-place changes to
-  `settings.MANUALLY_CLEANED`, `MANUALLY_STRIPPED` and `CUT_EMPTY_ELEMS`.
+- The whole namespace of trafilatura's modules is there, internals included: the helpers and constants of the
+  modules that run natively (`core`, `metadata`, `baseline`, `feeds`, `sitemaps`, `spider`, `downloads`) are native
+  functions with trafilatura's signatures (and courlan's/htmldate's functions these modules import, backed by the
+  native ports), and the constants (XPath lists, patterns, name sets) are built from the tables the native code uses.
+  Functions that change a tree in place change the caller's lxml tree the same way (`tools/internals_test.py` compares
+  all of them with trafilatura, courlan and htmldate). Not provided: the urllib3 pool and connection classes and the
+  pycurl handles of `downloads` (`create_pool`, `_initiate_pool`, `_get_retry_strategy`, `_Safe*`, `_final_url`,
+  `_send_pycurl_request`, ...), which the native HTTP client replaces.
+- The native pipeline does not call back into Python: monkeypatching a module function or constant (e.g.
+  `core.trafilatura_sequence`, `sitemaps.fetch_url`, `baseline.DEDUPE_SCAN_CAP`) does not change what `extract()` or
+  the crawlers do. The settings trafilatura documents as user-modifiable are honored: config files and `Extractor`
+  options, in-place changes to `settings.MANUALLY_CLEANED`, `MANUALLY_STRIPPED` and `CUT_EMPTY_ELEMS`, and a
+  reassigned `deduplication.LRU_TEST`.
+- `UrlStore.urldict` is a read-only snapshot of the native store.
 - Log records of the native network code are not emitted through Python's `logging` (CLI stderr differs; stdout and
   exit codes do not).
 - Optional trafilatura extras are treated as not installed (py3langid, brotli, zstd, pycurl, PySocks):

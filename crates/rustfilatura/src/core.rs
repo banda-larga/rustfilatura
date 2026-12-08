@@ -18,12 +18,12 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-const ESCALATION_MAX_LENGTH: usize = 3000;
-const ESCALATION_PAGE_SHARE: f64 = 0.2;
-const ESCALATION_ACCEPT_RATIO: f64 = 1.5;
-const ESCALATION_JUSTEXT_RATIO: f64 = 2.0;
+pub const ESCALATION_MAX_LENGTH: usize = 3000;
+pub const ESCALATION_PAGE_SHARE: f64 = 0.2;
+pub const ESCALATION_ACCEPT_RATIO: f64 = 1.5;
+pub const ESCALATION_JUSTEXT_RATIO: f64 = 2.0;
 
-const YAML_RESERVED: &[&str] = &["true", "false", "yes", "no", "on", "off", "y", "n", "null", "none", "~"];
+pub const YAML_RESERVED: &[&str] = &["true", "false", "yes", "no", "on", "off", "y", "n", "null", "none", "~"];
 
 /// _yaml_scalar(value)
 pub fn yaml_scalar(value: &str) -> String {
@@ -95,17 +95,17 @@ lazy_re!(
     r#""@type"\s*:\s*"DiscussionForumPosting"|"@type"\s*:\s*\[[^\]]*"DiscussionForumPosting""#
 );
 
-fn forum_thread_page(tree: Node) -> bool {
+pub fn forum_thread_page(tree: Node) -> bool {
     tree.findall(".//script[@type=\"application/ld+json\"]").into_iter().any(|script| {
         script.text().map_or(false, |t| !t.is_empty() && DISCUSSION_FORUM_POSTING_RE.is_match(&t))
     })
 }
 
-fn prepare_tree(tree: Node, options: &Extractor, url: Option<&str>) -> Result<Node> {
+pub fn prepare_tree(tree: Node, options: &Extractor, url: Option<&str>) -> Result<Node> {
     convert_tags(tree_cleaning(tree.deepcopy(), options)?, options, url)
 }
 
-fn extract_and_compare(cleaned_tree: Node, tree: Node, options: &Extractor) -> Result<(Node, String)> {
+pub fn extract_and_compare(cleaned_tree: Node, tree: Node, options: &Extractor) -> Result<(Node, String)> {
     let (postbody, temp_text) = extract_content(cleaned_tree, options)?;
     if !options.fast {
         return compare_extraction(tree, postbody, temp_text, options);
@@ -113,7 +113,7 @@ fn extract_and_compare(cleaned_tree: Node, tree: Node, options: &Extractor) -> R
     Ok((postbody, temp_text))
 }
 
-fn recall_retry(esc_tree: Node, r_options: &Extractor, url: Option<&str>) -> Result<(Node, String)> {
+pub fn recall_retry(esc_tree: Node, r_options: &Extractor, url: Option<&str>) -> Result<(Node, String)> {
     extract_and_compare(prepare_tree(esc_tree, r_options, url)?, esc_tree, r_options)
 }
 

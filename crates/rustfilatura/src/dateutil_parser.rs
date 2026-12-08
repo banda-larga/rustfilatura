@@ -720,7 +720,7 @@ enum PErr {
 impl From<Error> for PErr {
     fn from(e: Error) -> Self {
         match e.kind {
-            ErrorKind::Value | ErrorKind::Index => PErr::Caught,
+            ErrorKind::Value | ErrorKind::JsonDecode | ErrorKind::UnicodeEncode | ErrorKind::Index => PErr::Caught,
             _ => PErr::Other(e),
         }
     }

@@ -1302,7 +1302,7 @@ fn time_parser(timestring: &str) -> Result<(u32, u32, u32, u32)> {
     for d in DIRECTIVES {
         match dp_strptime(pystr::strip(timestring), d) {
             Ok(t) => return Ok((t.hour, t.minute, t.second, t.microsecond)),
-            Err(e) if e.kind == ErrorKind::Value => continue,
+            Err(e) if e.is_value_error() => continue,
             Err(e) => return Err(e),
         }
     }
@@ -1614,7 +1614,7 @@ impl Parser {
                 }
                 let do_ = match dp_strptime(token, directive) {
                     Ok(d) => d,
-                    Err(e) if e.kind == ErrorKind::Value => continue,
+                    Err(e) if e.is_value_error() => continue,
                     Err(e) => return Err(e),
                 };
                 let prev_value = self.get(component);
@@ -1637,7 +1637,7 @@ impl Parser {
                 if prev_type == token_type {
                     match dp_strptime(&prev_token, directive) {
                         Ok(_) => {}
-                        Err(e) if e.kind == ErrorKind::Value => {
+                        Err(e) if e.is_value_error() => {
                             self.unset_tokens.push((prev_token, prev_type, component.to_string()));
                             return Ok(self.set_and_return(token, token_type, component, &do_, false));
                         }
@@ -1660,7 +1660,7 @@ impl Parser {
         if passed {
             match self.try_directives(token, &nd, skip_component, Some("%y")) {
                 Ok(r) => return Ok(r),
-                Err(e) if e.kind == ErrorKind::Value => {}
+                Err(e) if e.is_value_error() => {}
                 Err(e) => return Err(e),
             }
         }

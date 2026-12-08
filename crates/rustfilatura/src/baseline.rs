@@ -10,9 +10,9 @@ use crate::utils::{copy_clean_tree, load_html, remove_control_characters, trim, 
 use crate::xmlout::delete_element;
 use crate::xpaths_gen::BASIC_CLEAN_XPATH;
 
-const HTML_TAG_NAMES: &str = "a|abbr|address|article|aside|b|blockquote|body|br|caption|cite|code|dd|del|div|dl|dt|em|figcaption|figure|footer|h[1-6]|head|header|hr|html|i|img|ins|kbd|li|main|mark|nav|ol|p|pre|q|quote|s|section|small|span|strong|sub|summary|sup|table|tbody|td|tfoot|th|thead|time|title|tr|u|ul";
+pub const HTML_TAG_NAMES: &str = "a|abbr|address|article|aside|b|blockquote|body|br|caption|cite|code|dd|del|div|dl|dt|em|figcaption|figure|footer|h[1-6]|head|header|hr|html|i|img|ins|kbd|li|main|mark|nav|ol|p|pre|q|quote|s|section|small|span|strong|sub|summary|sup|table|tbody|td|tfoot|th|thead|time|title|tr|u|ul";
 
-static HTML_MARKUP: std::sync::LazyLock<crate::pyre::Regex> = std::sync::LazyLock::new(|| {
+pub static HTML_MARKUP: std::sync::LazyLock<crate::pyre::Regex> = std::sync::LazyLock::new(|| {
     crate::pyre::Regex::with_flags(
         &format!(r"</({n})>|<({n})(?:/?>|\s[^<>=]*=[^<>]*>)", n = HTML_TAG_NAMES),
         crate::pyre::I,
@@ -28,12 +28,17 @@ pub fn basic_cleaning(tree: Node) -> Result<Node> {
     Ok(tree)
 }
 
-const JSON_TEXT_KEYS: [&str; 2] = ["articleBody", "reviewBody"];
-const DESCRIPTION_TYPES: [&str; 2] = ["Product", "VideoObject"];
-lazy_re!(JSON_HOOKS_RE, "articleBody|reviewBody|recipeInstructions|acceptedAnswer|\"Product\"|\"VideoObject\"|\"HowTo\"");
-const MIN_CONTENT_LENGTH: usize = 100;
+pub const JSON_TEXT_KEYS: [&str; 2] = ["articleBody", "reviewBody"];
+pub const DESCRIPTION_TYPES: [&str; 2] = ["Product", "VideoObject"];
+/// _JSON_HOOKS: the text keys, instruction/answer keys and the quoted @type values
+pub const JSON_HOOKS: [&str; 7] =
+    ["articleBody", "reviewBody", "recipeInstructions", "acceptedAnswer", "\"Product\"", "\"VideoObject\"", "\"HowTo\""];
+/// "|".join(re.escape(hook) for hook in JSON_HOOKS) (the hooks hold no characters re.escape changes)
+pub static JSON_HOOKS_RE: std::sync::LazyLock<crate::pyre::Regex> =
+    std::sync::LazyLock::new(|| crate::pyre::Regex::new(&JSON_HOOKS.join("|")).unwrap());
+pub const MIN_CONTENT_LENGTH: usize = 100;
 
-fn walk_json(node: Option<&JsonValue>, bodies: &mut Vec<String>, teasers: &mut Vec<String>) {
+pub fn walk_json(node: Option<&JsonValue>, bodies: &mut Vec<String>, teasers: &mut Vec<String>) {
     let node = match node {
         None => return,
         Some(n) => n,
@@ -95,7 +100,7 @@ fn walk_json(node: Option<&JsonValue>, bodies: &mut Vec<String>, teasers: &mut V
     }
 }
 
-fn discourse_texts(tree: Node) -> Vec<String> {
+pub fn discourse_texts(tree: Node) -> Vec<String> {
     let node = match tree.find(".//div[@id=\"data-preloaded\"]") {
         None => return vec![],
         Some(n) => n,
@@ -145,7 +150,7 @@ fn discourse_texts(tree: Node) -> Vec<String> {
 }
 
 /// _render_text(raw)
-fn render_text(raw: &str) -> String {
+pub fn render_text(raw: &str) -> String {
     let raw = remove_control_characters(&crate::htmlentities::unescape(raw));
     if HTML_MARKUP.is_match(&raw) {
         if let Ok(frag) = crate::lxmlhtml::fragment_fromstring_create_parent(&raw, "div") {
@@ -157,7 +162,7 @@ fn render_text(raw: &str) -> String {
     trim(&raw)
 }
 
-fn build_body(texts: &[String], dedupe: bool) -> Result<(Node, String)> {
+pub fn build_body(texts: &[String], dedupe: bool) -> Result<(Node, String)> {
     let postbody = element("body")?;
     let mut temp_text = String::new();
     let mut temp_len = 0usize;
@@ -184,13 +189,13 @@ fn build_body(texts: &[String], dedupe: bool) -> Result<(Node, String)> {
     Ok((postbody, temp_text))
 }
 
-fn attempt(texts: &[String], dedupe: bool) -> Result<Option<(Node, String, usize)>> {
+pub fn attempt(texts: &[String], dedupe: bool) -> Result<Option<(Node, String, usize)>> {
     let (postbody, temp_text) = build_body(texts, dedupe)?;
     let l = pystr::len(&temp_text);
     Ok(if l > MIN_CONTENT_LENGTH { Some((postbody, temp_text, l)) } else { None })
 }
 
-fn collect_json_content(tree: Node) -> (Vec<String>, Vec<String>) {
+pub fn collect_json_content(tree: Node) -> (Vec<String>, Vec<String>) {
     let mut bodies = Vec::new();
     let mut teasers = Vec::new();
     for elem in tree.findall(".//script[@type=\"application/ld+json\"]") {
@@ -278,7 +283,7 @@ pub fn baseline(input: HtmlInput) -> Result<(Node, String, usize)> {
     }
 }
 
-const BLOCK_ELEMS: &[&str] = &[
+pub const BLOCK_ELEMS: &[&str] = &[
     "address", "article", "aside", "blockquote", "br", "dd", "div", "dl", "dt", "figcaption", "figure", "footer",
     "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol", "p", "pre", "section",
     "summary", "table", "td", "th", "tr", "ul",
@@ -310,7 +315,7 @@ pub fn block_text(element: Node) -> Result<String> {
     spaced_text(element.deepcopy())
 }
 
-fn spaced_text(element: Node) -> Result<String> {
+pub fn spaced_text(element: Node) -> Result<String> {
     let mut it = element.iter(Tags::Names(BLOCK_ELEMS));
     while let Some(elem) = it.next() {
         let t = elem.text().filter(|t| !t.is_empty());

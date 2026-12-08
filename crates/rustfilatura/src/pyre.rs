@@ -1084,6 +1084,11 @@ impl Regex {
         Ok(Regex { compiled, translated, prefilter, has_g, pattern: pattern.to_string(), flags, full: OnceLock::new() })
     }
 
+    /// Python `re` flags of the pattern (I, M, S, X share Python's values)
+    pub fn flags(&self) -> u32 {
+        self.flags
+    }
+
     fn c(&self) -> &Compiled {
         self.compiled.get_or_init(|| {
             build_fancy(&self.translated, self.flags).unwrap_or_else(|e| panic!("regex compile {:?}: {}", self.pattern, e))

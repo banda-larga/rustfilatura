@@ -36,3 +36,7 @@ jobs:
           git clone --depth 1 --branch v2.4.0 https://github.com/adbar/trafilatura /tmp/trafilatura
           ls /tmp/trafilatura/tests/cache/*.html /tmp/trafilatura/tests/eval/*.html | head -300 > /tmp/pages.txt
           python -W ignore tools/pyapi_test.py /tmp/pages.txt
+      - name: Compare module internals with trafilatura, courlan and htmldate
+        run: |
+          ls /tmp/trafilatura/tests/cache/*.html | head -80 > /tmp/internals_pages.txt
+          python -W ignore tools/internals_test.py /tmp/internals_pages.txt

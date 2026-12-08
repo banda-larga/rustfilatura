@@ -801,7 +801,7 @@ pub fn text_chars_test(s: Option<&str>) -> bool {
 static LINE_CACHE: LazyLock<Mutex<HashMap<String, Option<String>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub fn error_kind_is_value(e: &Error) -> bool {
-    e.kind == ErrorKind::Value
+    e.is_value_error()
 }
 
 #[cfg(test)]

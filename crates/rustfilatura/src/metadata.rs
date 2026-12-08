@@ -75,9 +75,9 @@ lazy_re!(
 );
 lazy_re!(TITLE_SPLIT, r"(?:\s+[–•·—|⁄*⋆~‹«<›»>:-])+\s+");
 lazy_re!(NON_WORD, r"\W+");
-const GENERIC_HOST_LABELS: &[&str] = &["blog", "blogs", "home", "info", "news", "online", "shop", "store", "web"];
+pub const GENERIC_HOST_LABELS: &[&str] = &["blog", "blogs", "home", "info", "news", "online", "shop", "store", "web"];
 lazy_re!(HOSTNAME_REGEX, r"(?:[\w-]+\.)+(?:[^\W\d_]{2,}|xn--[a-z\d-]+)");
-lazy_re!(CLEAN_META_TAGS, r#"["']"#);
+lazy_re!(CLEAN_META_TAGS, r#"["\']"#);
 lazy_re!(LICENSE_REGEX, r"/(by-nc-nd|by-nc-sa|by-nc|by-nd|by-sa|by|zero)/([1-9]\.[0-9])");
 lazy_re!(
     TEXT_LICENSE_REGEX,
@@ -87,55 +87,98 @@ lazy_re!(
 lazy_re!(TITLE_AFTER_HEADLINE, r"\s*(?:[|–—•·~»›«‹-]|\s:)(?:\s+|$)");
 lazy_re!(TITLE_BEFORE_HEADLINE, r"(?:\s[|–—•·~:»›/-]|:)\s*$");
 
-static HEADLINE_CONTENT: LazyLock<&'static XPath> = LazyLock::new(|| &xp::HEADLINE_CONTENT);
+pub static HEADLINE_CONTENT: LazyLock<&'static XPath> = LazyLock::new(|| &xp::HEADLINE_CONTENT);
 
-const OG_AUTHOR: [&str; 2] = ["og:author", "og:article:author"];
-const EXTRA_META: [&str; 3] = ["charset", "http-equiv", "property"];
-const BACKUP_ORDER: [&str; 2] = ["application-name", "twitter:site"];
-const URL_SELECTORS: [&str; 3] = [
+/// separators of title segments (TITLE_SPLIT)
+pub const TITLE_SEPARATORS: &str = "–•·—|⁄*⋆~‹«<›»>:-";
+/// TITLE_TYPOGRAPHY: quotes and dashes read alike, soft hyphens dropped
+pub const TITLE_TYPOGRAPHY: &[(char, Option<char>)] = &[
+    ('„', Some('"')),
+    ('“', Some('"')),
+    ('”', Some('"')),
+    ('«', Some('"')),
+    ('»', Some('"')),
+    ('‘', Some('\'')),
+    ('’', Some('\'')),
+    ('‚', Some('\'')),
+    ('–', Some('-')),
+    ('—', Some('-')),
+    ('\u{ad}', None),
+];
+
+pub const METANAME_AUTHOR: &[&str] = &[
+    "article:author", "atc-metaauthor", "author", "authors", "byl", "citation_author", "creator", "dc.creator",
+    "dc.creator.aut", "dc:creator", "dcsext.author", "dcterms.creator", "dcterms.creator.aut", "parsely-author",
+    "rbauthors", "sailthru.author", "shareaholic:article_author_name",
+];
+pub const METANAME_DESCRIPTION: &[&str] = &[
+    "dc.description", "dc:description", "dcterms.abstract", "dcterms.description", "description",
+    "sailthru.description", "twitter:description",
+];
+pub const METANAME_PUBLISHER: &[&str] = &[
+    "article:publisher", "citation_journal_title", "copyright", "dc.publisher", "dc:publisher", "dcterms.publisher",
+    "publisher", "rbpubname", "sailthru.publisher",
+];
+pub const METANAME_TAG: &[&str] =
+    &["citation_keywords", "dcterms.subject", "keywords", "parsely-tags", "shareaholic:keywords", "tags"];
+pub const METANAME_TITLE: &[&str] = &[
+    "citation_title", "dc.title", "dcterms.title", "fb_title", "headline", "parsely-title", "rbtitle", "sailthru.title",
+    "shareaholic:title", "title", "twitter:title",
+];
+pub const METANAME_IMAGE: &[&str] =
+    &["image", "og:image", "og:image:secure_url", "og:image:url", "twitter:image", "twitter:image:src"];
+pub const PROPERTY_AUTHOR: &[&str] = &["article:author", "author"];
+pub const OG_PROPERTIES: &[(&str, &str)] = &[
+    ("og:title", "title"),
+    ("og:description", "description"),
+    ("og:site_name", "sitename"),
+    ("og:image", "image"),
+    ("og:image:url", "image"),
+    ("og:image:secure_url", "image"),
+];
+pub const OG_AUTHOR: &[&str] = &["og:author", "og:article:author"];
+pub const EXTRA_META: &[&str] = &["charset", "http-equiv", "property"];
+pub const BACKUP_ORDER: &[&str] = &["application-name", "twitter:site"];
+pub const URL_SELECTORS: &[&str] = &[
     ".//head//link[@rel=\"canonical\"]",
     ".//head//base",
     ".//head//link[@rel=\"alternate\"][@hreflang=\"x-default\"]",
 ];
 
+/// META_FIELDS: meta attribute -> {key -> Document field}, built as trafilatura builds it
+/// (later entries override earlier ones)
+pub static META_FIELDS: LazyLock<Vec<(&'static str, indexmap::IndexMap<&'static str, &'static str>)>> =
+    LazyLock::new(|| {
+        fn put(m: &mut indexmap::IndexMap<&'static str, &'static str>, keys: &[&'static str], v: &'static str) {
+            for k in keys {
+                m.insert(k, v);
+            }
+        }
+        let mut property = indexmap::IndexMap::new();
+        put(&mut property, &["article:tag"], "tags");
+        put(&mut property, &["article:publisher"], "sitename");
+        put(&mut property, PROPERTY_AUTHOR, "author");
+        let images: Vec<&'static str> = METANAME_IMAGE.iter().copied().filter(|n| !n.starts_with("og:")).collect();
+        put(&mut property, &images, "image");
+        let mut name = indexmap::IndexMap::new();
+        put(&mut name, METANAME_TAG, "tags");
+        put(&mut name, &["twitter:url"], "url");
+        put(&mut name, &["twitter:site"], "backup");
+        put(&mut name, &["application-name"], "backup");
+        put(&mut name, METANAME_IMAGE, "image");
+        put(&mut name, METANAME_PUBLISHER, "sitename");
+        put(&mut name, METANAME_DESCRIPTION, "description");
+        put(&mut name, METANAME_TITLE, "title");
+        put(&mut name, METANAME_AUTHOR, "author");
+        let mut itemprop = indexmap::IndexMap::new();
+        put(&mut itemprop, &["author"], "author");
+        put(&mut itemprop, &["description"], "description");
+        put(&mut itemprop, &["headline"], "title");
+        vec![("property", property), ("name", name), ("itemprop", itemprop)]
+    });
+
 fn meta_field(attr: &str, key: &str) -> Option<&'static str> {
-    match attr {
-        "property" => match key {
-            "article:author" | "author" => Some("author"),
-            "article:publisher" => Some("sitename"),
-            "article:tag" => Some("tags"),
-            "image" | "twitter:image" | "twitter:image:src" => Some("image"),
-            _ => None,
-        },
-        "name" => match key {
-            "application-name" | "twitter:site" => Some("backup"),
-            "article:author" | "atc-metaauthor" | "author" | "authors" | "byl" | "citation_author" | "creator"
-            | "dc.creator" | "dc.creator.aut" | "dc:creator" | "dcsext.author" | "dcterms.creator"
-            | "dcterms.creator.aut" | "parsely-author" | "rbauthors" | "sailthru.author"
-            | "shareaholic:article_author_name" => Some("author"),
-            "article:publisher" | "citation_journal_title" | "copyright" | "dc.publisher" | "dc:publisher"
-            | "dcterms.publisher" | "publisher" | "rbpubname" | "sailthru.publisher" => Some("sitename"),
-            "citation_keywords" | "dcterms.subject" | "keywords" | "parsely-tags" | "shareaholic:keywords" | "tags" => {
-                Some("tags")
-            }
-            "citation_title" | "dc.title" | "dcterms.title" | "fb_title" | "headline" | "parsely-title"
-            | "rbtitle" | "sailthru.title" | "shareaholic:title" | "title" | "twitter:title" => Some("title"),
-            "dc.description" | "dc:description" | "dcterms.abstract" | "dcterms.description" | "description"
-            | "sailthru.description" | "twitter:description" => Some("description"),
-            "image" | "og:image" | "og:image:secure_url" | "og:image:url" | "twitter:image" | "twitter:image:src" => {
-                Some("image")
-            }
-            "twitter:url" => Some("url"),
-            _ => None,
-        },
-        "itemprop" => match key {
-            "author" => Some("author"),
-            "description" => Some("description"),
-            "headline" => Some("title"),
-            _ => None,
-        },
-        _ => None,
-    }
+    META_FIELDS.iter().find(|(a, _)| *a == attr).and_then(|(_, m)| m.get(key).copied())
 }
 
 /// normalize_tags(tags)
@@ -209,7 +252,7 @@ pub fn extract_meta_json(tree: Node, metadata: &mut MetaDoc, backup_sitename: Op
 }
 
 /// extract_opengraph(tree)
-fn extract_opengraph(tree: Node) -> Result<MetaDoc> {
+pub fn extract_opengraph(tree: Node) -> Result<MetaDoc> {
     let mut m = MetaDoc::default();
     for elem in crate::xpath::xpath_nodes(tree, ".//head/meta[starts-with(@property, \"og:\")]")? {
         let property_name = elem.get("property");
@@ -218,9 +261,15 @@ fn extract_opengraph(tree: Node) -> Result<MetaDoc> {
             match property_name.as_deref() {
                 Some("og:type") => m.pagetype = Some(pystr::lower(&content)),
                 Some("og:description") => m.description = Some(HTML_STRIP_TAGS.sub("", &content, 0)),
-                Some("og:title") => m.title = TitleVal::Str(content),
-                Some("og:site_name") => m.sitename = Some(content),
-                Some("og:image") | Some("og:image:url") | Some("og:image:secure_url") => m.image = Some(content),
+                Some(p) if OG_PROPERTIES.iter().any(|(k, _)| *k == p) => {
+                    match OG_PROPERTIES.iter().find(|(k, _)| *k == p).map(|(_, f)| *f) {
+                        Some("title") => m.title = TitleVal::Str(content),
+                        Some("description") => m.description = Some(content),
+                        Some("sitename") => m.sitename = Some(content),
+                        Some("image") => m.image = Some(content),
+                        _ => {}
+                    }
+                }
                 Some("og:url") => {
                     if m.url.as_deref().map_or(true, |u| u.is_empty()) && is_valid_url(Some(&content)) {
                         m.url = Some(content);
@@ -245,32 +294,30 @@ pub fn split_title(title: &str) -> Option<(String, String)> {
 }
 
 /// names_site(name, segment, max_extra)
-fn names_site(name: &str, segment: &str, max_extra: usize) -> bool {
+pub fn names_site(name: &str, segment: &str, max_extra: i64) -> bool {
     let name = NON_WORD.sub("", &pystr::lower(name), 0);
     if name.is_empty() || segment.is_empty() {
         return false;
     }
-    let (ln, ls) = (pystr::len(&name), pystr::len(segment));
+    let (ln, ls) = (pystr::len(&name) as i64, pystr::len(segment) as i64);
     segment == name
-        || (ln > 3 && ((ls > 3 && name.contains(segment)) || (segment.contains(name.as_str()) && ls.saturating_sub(ln) <= max_extra && ls >= ln)))
+        || (ln > 3 && ((ls > 3 && name.contains(segment)) || (segment.contains(name.as_str()) && ls - ln <= max_extra)))
 }
 
 fn typography(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        match c {
-            '„' | '“' | '”' | '«' | '»' => out.push('"'),
-            '‘' | '’' | '‚' => out.push('\''),
-            '–' | '—' => out.push('-'),
-            '\u{ad}' => {}
-            c => out.push(c),
+        match TITLE_TYPOGRAPHY.iter().find(|(k, _)| *k == c) {
+            Some((_, Some(r))) => out.push(*r),
+            Some((_, None)) => {}
+            None => out.push(c),
         }
     }
     out
 }
 
 /// title_from_headline(title, tree, sitename)
-fn title_from_headline(title: &str, tree: Node, sitename: Option<&str>) -> Result<String> {
+pub fn title_from_headline(title: &str, tree: Node, sitename: Option<&str>) -> Result<String> {
     let normalized = pystr::trim(&unescape(title));
     let site = NON_WORD.sub("", &pystr::lower(sitename.unwrap_or("")), 0);
     let mut candidates: Vec<String> = Vec::new();
@@ -306,7 +353,7 @@ fn title_from_headline(title: &str, tree: Node, sitename: Option<&str>) -> Resul
 }
 
 /// strip_site_suffix(title, sitename, hostname)
-fn strip_site_suffix(title: &str, sitename: Option<&str>, hostname: Option<&str>) -> String {
+pub fn strip_site_suffix(title: &str, sitename: Option<&str>, hostname: Option<&str>) -> String {
     let parts = match split_title(title) {
         None => return title.to_string(),
         Some(p) => p,
@@ -318,14 +365,14 @@ fn strip_site_suffix(title: &str, sitename: Option<&str>, hostname: Option<&str>
     let l1 = if GENERIC_HOST_LABELS.contains(&first.as_str()) { String::new() } else { first };
     let dom = extract_domain(&format!("http://{}", host), None).unwrap_or_default();
     let l2 = dom.split('.').next().unwrap().to_string();
-    if names_site(sitename.unwrap_or(""), &last, 4) || [l1, l2].iter().any(|l| names_site(l, &last, pystr::len(&last))) {
+    if names_site(sitename.unwrap_or(""), &last, 4) || [l1, l2].iter().any(|l| names_site(l, &last, pystr::len(&last) as i64)) {
         return parts.0;
     }
     title.to_string()
 }
 
 /// extract_language(tree)
-fn extract_language(tree: Node) -> Option<String> {
+pub fn extract_language(tree: Node) -> Option<String> {
     let mut candidates: Vec<Option<String>> = tree.iter(Tags::Names(&["html"])).map(|e| e.get("lang")).collect();
     let metas: Vec<Node> = tree.iter(Tags::Names(&["meta"])).collect();
     for m in &metas {
@@ -342,14 +389,14 @@ fn extract_language(tree: Node) -> Option<String> {
 }
 
 /// examine_meta(tree) -> (metadata, backup sitename)
-fn examine_meta(tree: Node) -> Result<(MetaDoc, Option<String>)> {
+pub fn examine_meta(tree: Node) -> Result<(MetaDoc, Option<String>)> {
     let mut metadata = extract_opengraph(tree)?;
     let mut tags: Vec<String> = Vec::new();
     let mut article_tags: Vec<usize> = Vec::new();
     let mut backups: Vec<(String, String)> = Vec::new();
     for elem in tree.findall(".//head/meta[@content]") {
         let content = pystr::strip(&HTML_STRIP_TAGS.sub("", &elem.get_or_empty("content"), 0)).to_string();
-        let attr = ["property", "name", "itemprop"].into_iter().find(|a| elem.has_attr(a));
+        let attr = META_FIELDS.iter().map(|(a, _)| *a).find(|a| elem.has_attr(a));
         let attr = match attr {
             Some(a) if !content.is_empty() => a,
             _ => continue,
@@ -419,7 +466,7 @@ fn examine_meta(tree: Node) -> Result<(MetaDoc, Option<String>)> {
 }
 
 /// extract_metainfo(tree, expressions, len_limit)
-fn extract_metainfo_nodes(results: Vec<Node>, len_limit: usize) -> Option<String> {
+pub fn extract_metainfo_nodes(results: Vec<Node>, len_limit: usize) -> Option<String> {
     for elem in results {
         let content = trim_owned(elem.itertext_join(" "));
         let l = pystr::len(&content);
@@ -431,7 +478,7 @@ fn extract_metainfo_nodes(results: Vec<Node>, len_limit: usize) -> Option<String
 }
 
 /// examine_title_element(tree) -> (title, first, second)
-fn examine_title_element(tree: Node) -> (String, Option<String>, Option<String>) {
+pub fn examine_title_element(tree: Node) -> (String, Option<String>, Option<String>) {
     if let Some(t) = tree.find(".//head//title") {
         let title = trim_owned(t.text_content());
         if let Some((a, b)) = split_title(&title) {
@@ -443,7 +490,7 @@ fn examine_title_element(tree: Node) -> (String, Option<String>, Option<String>)
 }
 
 /// extract_title(tree)
-fn extract_title(tree: Node) -> Result<Option<String>> {
+pub fn extract_title(tree: Node) -> Result<Option<String>> {
     let h1_results = tree.findall(".//h1");
     if h1_results.len() == 1 {
         let t = block_text(h1_results[0])?;
@@ -490,7 +537,7 @@ lazy_re!(AUTHOR_CLASS_GENERIC, "author|channel-name|zuozhe|bianji|xiaobian|submi
 lazy_re!(AUTHOR_ID_ANY, "[Aa]uthor");
 lazy_re!(AUTHOR_CLASS_ANY, "[Aa]uthor|screenname|writer|[Bb]yline");
 
-fn author_specific(tree: Node) -> Vec<Node> {
+pub fn author_specific(tree: Node) -> Vec<Node> {
     tree.iter(Tags::Names(&["a", "address", "div", "link", "p", "span", "strong", "author"]))
         .filter(|e| {
             e.has_tag("author")
@@ -504,7 +551,7 @@ fn author_specific(tree: Node) -> Vec<Node> {
         .collect()
 }
 
-fn author_generic(tree: Node) -> Vec<Node> {
+pub fn author_generic(tree: Node) -> Vec<Node> {
     tree.iter(Tags::Names(&["a", "div", "h3", "h4", "p", "span"]))
         .filter(|e| {
             matches!(e.get("class").as_deref(), Some("byline") | Some("username") | Some("byl") | Some("BBL"))
@@ -515,7 +562,7 @@ fn author_generic(tree: Node) -> Vec<Node> {
         .collect()
 }
 
-fn author_any(tree: Node) -> Vec<Node> {
+pub fn author_any(tree: Node) -> Vec<Node> {
     tree.iter(Tags::Elements)
         .filter(|e| {
             e.get_or_empty("data-component").contains("Byline")
@@ -526,7 +573,7 @@ fn author_any(tree: Node) -> Vec<Node> {
         .collect()
 }
 
-fn author_discard(tree: Node) -> Vec<Node> {
+pub fn author_discard(tree: Node) -> Vec<Node> {
     tree.iter(Tags::Names(&["a", "div", "section", "span"]))
         .filter(|e| {
             matches!(e.get("class").as_deref(), Some("title") | Some("date"))
@@ -538,7 +585,7 @@ fn author_discard(tree: Node) -> Vec<Node> {
 }
 
 /// extract_author(tree)
-fn extract_author(tree: Node) -> Result<Option<String>> {
+pub fn extract_author(tree: Node) -> Result<Option<String>> {
     let subtree = tree.deepcopy();
     // prune_unwanted_nodes with the two AUTHOR_DISCARD_XPATHS (a Python function and an XPath)
     for elem in author_discard(subtree) {
@@ -559,7 +606,7 @@ fn extract_author(tree: Node) -> Result<Option<String>> {
 }
 
 /// extract_url(tree, default_url)
-fn extract_url(tree: Node, default_url: Option<&str>) -> Result<Option<String>> {
+pub fn extract_url(tree: Node, default_url: Option<&str>) -> Result<Option<String>> {
     let mut url: Option<String> = None;
     for selector in URL_SELECTORS {
         let element = tree.find(selector);
@@ -600,7 +647,7 @@ fn extract_url(tree: Node, default_url: Option<&str>) -> Result<Option<String>> 
 }
 
 /// extract_catstags(metatype, tree)
-fn extract_catstags(metatype: &str, tree: Node) -> Result<Vec<String>> {
+pub fn extract_catstags(metatype: &str, tree: Node) -> Result<Vec<String>> {
     let mut results: Vec<String> = Vec::new();
     let regexpr = format!("/{}(?:y|ies|s)?/", metatype.trim_end_matches('y'));
     let re = crate::pyre::Regex::cached(&regexpr, 0)?;
@@ -639,7 +686,7 @@ fn extract_catstags(metatype: &str, tree: Node) -> Result<Vec<String>> {
     Ok(results)
 }
 
-fn parse_license_element(element: Node, strict: bool) -> Result<Option<String>> {
+pub fn parse_license_element(element: Node, strict: bool) -> Result<Option<String>> {
     if let Some(m) = LICENSE_REGEX.search(&element.get_or_empty("href")) {
         return Ok(Some(format!("CC {} {}", pystr::upper(m.group(1).unwrap()), m.group(2).unwrap())));
     }
@@ -653,7 +700,7 @@ fn parse_license_element(element: Node, strict: bool) -> Result<Option<String>> 
     Ok(None)
 }
 
-fn extract_license(tree: Node) -> Result<Option<String>> {
+pub fn extract_license(tree: Node) -> Result<Option<String>> {
     for element in tree.findall(".//a[@rel][@href]") {
         let rel_low = pystr::lower(&element.get_or_empty("rel"));
         if !pystr::split_ws(&rel_low).contains(&"license") {

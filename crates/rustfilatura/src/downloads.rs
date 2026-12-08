@@ -61,7 +61,7 @@ fn cfg_bool(config: &Config, key: &str, fallback: bool) -> bool {
 }
 
 /// _ssrf_active(config) (no proxy support in the reference environment)
-fn ssrf_active(config: &Config) -> bool {
+pub fn ssrf_active(config: &Config) -> bool {
     cfg_bool(config, "SSRF_PROTECTION", true)
 }
 
@@ -330,4 +330,69 @@ pub fn buffered_downloads(bufferlist: Vec<String>, download_threads: usize, opti
 pub fn buffered_response_downloads(bufferlist: Vec<String>, download_threads: usize, options: Option<Extractor>) -> std::sync::mpsc::Receiver<(String, Option<Response>)> {
     let config = options.as_ref().map(|o| o.config.clone()).unwrap_or_else(|| DEFAULT_CONFIG.clone());
     buffered_map(bufferlist, download_threads, Arc::new(move |u: &str| fetch_response(u, false, false, &config)))
+}
+
+/// proxies libcurl reads from the environment on its own (trafilatura's CURL_PROXY_VARS)
+pub const CURL_PROXY_VARS: [&str; 5] = ["http_proxy", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"];
+/// SSL-related libcurl error codes (trafilatura's CURL_SSL_ERRORS)
+pub const CURL_SSL_ERRORS: [i64; 11] = [35, 54, 58, 59, 60, 64, 66, 77, 82, 83, 91];
+
+/// _send_urllib_request(url, no_ssl, config): Err(message) where trafilatura raises _SSLRetryError
+pub fn send_urllib_request_checked(url: &str, no_ssl: bool, config: &Config) -> std::result::Result<Option<Response>, String> {
+    match send_urllib_request(url, no_ssl, config) {
+        Ok(r) => Ok(r),
+        Err(SendError::SslRetry(msg)) => Err(msg),
+    }
+}
+
+/// _normalize_ip(addr): the address in canonical form, IPv4-mapped IPv6 as IPv4 (an IPv6
+/// zone id is kept, as ipaddress keeps it); None for invalid addresses
+pub fn normalize_ip(addr: &str) -> Option<String> {
+    use std::net::IpAddr;
+    let (bare, zone) = match addr.split_once('%') {
+        Some((a, z)) if a.contains(':') && !z.is_empty() && !z.contains('%') && !z.contains('/') => (a, Some(z)),
+        _ => (addr, None),
+    };
+    let ip: IpAddr = bare.parse().ok()?;
+    Some(match ip {
+        IpAddr::V4(a) if zone.is_none() => a.to_string(),
+        IpAddr::V4(_) => return None,
+        IpAddr::V6(a) => match a.to_ipv4_mapped() {
+            Some(m) => m.to_string(),
+            None => match zone {
+                Some(z) => format!("{}%{}", a, z),
+                None => a.to_string(),
+            },
+        },
+    })
+}
+
+/// _vet_peer(host): Err(message) for a non-global address (OSError in trafilatura), None
+/// (ValueError) for an invalid one
+pub fn vet_peer(host: &str) -> Option<std::result::Result<(), String>> {
+    let norm = normalize_ip(host)?;
+    let bare = norm.split('%').next().unwrap_or("");
+    let ip: std::net::IpAddr = bare.parse().ok()?;
+    Some(if http::is_global(ip) {
+        Ok(())
+    } else {
+        Err(format!("SSRF protection: connection to non-public address blocked: {}", host))
+    })
+}
+
+/// _parse_curl_headers(raw): headers of the last response of a redirect chain
+pub fn parse_curl_headers(raw: &[u8]) -> Vec<(String, String)> {
+    // iso-8859-1: one character per byte
+    let text: String = raw.iter().map(|&b| b as char).collect();
+    let mut headers: indexmap::IndexMap<String, String> = indexmap::IndexMap::new();
+    for line in crate::pystr::splitlines(&text) {
+        if line.starts_with("HTTP/") {
+            headers.clear();
+            continue;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(crate::pystr::strip(name).to_string(), crate::pystr::strip(value).to_string());
+        }
+    }
+    headers.into_iter().collect()
 }

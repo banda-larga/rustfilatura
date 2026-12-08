@@ -539,7 +539,7 @@ fn custom_parse(string: &str, outputformat: &str, min_date: &DateTime, max_date:
                 Ok(d) => candidate = Some(d),
                 Err(_) => match crate::dateutil_parser::parse(string) {
                     Ok(d) => candidate = Some(d),
-                    Err(e) if matches!(e.kind, ErrorKind::Overflow | ErrorKind::Type | ErrorKind::Value) => {}
+                    Err(e) if (matches!(e.kind, ErrorKind::Overflow | ErrorKind::Type) || e.is_value_error()) => {}
                     Err(e) => return Err(e),
                 },
             }
@@ -599,7 +599,7 @@ fn has_date_cue(string: &str, min_date: &DateTime, max_date: &DateTime) -> Resul
 fn external_date(string: &str) -> Result<Option<DateTime>> {
     match crate::dateparser::get_date_obj(string) {
         Ok(d) => Ok(d),
-        Err(e) if matches!(e.kind, ErrorKind::Overflow | ErrorKind::Value | ErrorKind::JsonDecode) => Ok(None),
+        Err(e) if (e.kind == ErrorKind::Overflow || e.is_value_error()) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -736,7 +736,7 @@ fn idiosyncrasies_search(htmlstring: &str, options: &Extractor) -> Result<Option
     })();
     match candidate {
         Ok(d) => Ok(validate_and_convert(Some(&d), &options.format, &options.min, &options.max)),
-        Err(e) if matches!(e.kind, ErrorKind::Index | ErrorKind::Value) => Ok(None),
+        Err(e) if (e.kind == ErrorKind::Index || e.is_value_error()) => Ok(None),
         Err(e) => Err(e),
     }
 }

@@ -625,6 +625,27 @@ impl UrlStore {
 
     // DOMAINS
 
+    /// The domain entries (courlan's urldict): (domain, count, cursor, rules, state 1-3,
+    /// timestamp in microseconds, total, [(path, visited)])
+    #[allow(clippy::type_complexity)]
+    pub fn domain_entries(&self) -> Vec<(String, i64, usize, Option<RobotFileParser>, u8, Option<i64>, usize, Vec<(String, bool)>)> {
+        self.urldict
+            .iter()
+            .map(|(d, e)| {
+                let state = match e.state {
+                    State::Open => 1,
+                    State::AllVisited => 2,
+                    State::Busted => 3,
+                };
+                let tuples = e.tuples.iter().map(|t| {
+                    let t = t.read().unwrap();
+                    (t.urlpath.clone(), t.visited)
+                }).collect();
+                (d.clone(), e.count, e.cursor, e.rules.clone(), state, e.timestamp, e.total, tuples)
+            })
+            .collect()
+    }
+
     pub fn get_known_domains(&self) -> Vec<String> {
         self.urldict.keys().cloned().collect()
     }

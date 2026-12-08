@@ -14,20 +14,20 @@ use std::sync::LazyLock;
 pub const SITEMAP_NAMESPACE: &str = "http://www.sitemaps.org/schemas/sitemap/0.9";
 pub const XHTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
 
-static SITEMAP_NAMESPACE_REGEX: LazyLock<Regex> =
+pub static SITEMAP_NAMESPACE_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"https?://(?:www\.)?(?:sitemaps\.org|google\.com)/schemas/sitemap/[\d.]+/?$").unwrap());
-static SCHEME_AND_WWW: LazyLock<Regex> = LazyLock::new(|| Regex::with_flags(r"^https?://(?:www\.)?", crate::pyre::I).unwrap());
-static WHITELISTED_PLATFORMS: LazyLock<Regex> = LazyLock::new(|| {
+pub static SCHEME_AND_WWW: LazyLock<Regex> = LazyLock::new(|| Regex::with_flags(r"^https?://(?:www\.)?", crate::pyre::I).unwrap());
+pub static WHITELISTED_PLATFORMS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:blogger|blogpost|ghost|hubspot|livejournal|medium|typepad|squarespace|tumblr|weebly|wix|wordpress)\.").unwrap()
 });
-const LEADING_SPACE: &str = "\u{feff} \t\r\n";
-static SITEMAP_FORMAT: LazyLock<Regex> =
+pub const LEADING_SPACE: &str = "\u{feff} \t\r\n";
+pub static SITEMAP_FORMAT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^.{0,5}<\?xml|<(?:[\w.-]+:)?(?:sitemapindex|sitemap|urlset)\b").unwrap());
-static DETECT_SITEMAP_LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\.xml(\..{2,4})?$|\.xml[?#]").unwrap());
-static DETECT_LINKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://[^\s<"]+(?<!')"#).unwrap());
-static HTML_START: LazyLock<Regex> = LazyLock::new(|| Regex::with_flags(r"<!doctype html|<html", crate::pyre::I).unwrap());
-static SCRUB_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\?.*$|#.*$").unwrap());
-static POTENTIAL_SITEMAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\.xml\b").unwrap());
+pub static DETECT_SITEMAP_LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\.xml(\..{2,4})?$|\.xml[?#]").unwrap());
+pub static DETECT_LINKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://[^\s<"]+(?<!\')"#).unwrap());
+pub static HTML_START: LazyLock<Regex> = LazyLock::new(|| Regex::with_flags(r"<!doctype html|<html", crate::pyre::I).unwrap());
+pub static SCRUB_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\?.*$|#.*$").unwrap());
+pub static POTENTIAL_SITEMAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\.xml\b").unwrap());
 
 pub const GUESSES: [&str; 5] = ["sitemap.xml", "sitemap.xml.gz", "sitemap", "sitemap_index.xml", "sitemap_news.xml"];
 pub const MAX_SITEMAP_SIZE: i64 = 52_428_800;
@@ -44,6 +44,9 @@ pub struct SitemapObject {
     pub sitemap_urls: Vec<String>,
     pub target_lang: Option<String>,
     pub urls: Vec<String>,
+    /// the content holds lone surrogates: encoding it for the XML parser failed
+    /// (UnicodeEncodeError in trafilatura, raised by extract_sitemap_links)
+    pub encode_error: bool,
 }
 
 impl SitemapObject {
@@ -59,6 +62,7 @@ impl SitemapObject {
             sitemap_urls: sitemapsurls,
             target_lang: target_lang.map(|s| s.to_string()),
             urls: Vec::new(),
+            encode_error: false,
         }
     }
 
@@ -107,8 +111,13 @@ impl SitemapObject {
         self.content = content;
     }
 
+    /// lang_candidates for an entry without children
+    pub fn lang_candidates_none(&self, location: &str) -> Vec<String> {
+        vec![location.to_string()]
+    }
+
     /// lang_candidates(entry, location)
-    fn lang_candidates(&self, entry: Node, location: &str) -> Vec<String> {
+    pub fn lang_candidates(&self, entry: Node, location: &str) -> Vec<String> {
         let lang = match &self.target_lang {
             None => return vec![location.to_string()],
             Some(l) => pystr::lower(l),
@@ -143,6 +152,11 @@ impl SitemapObject {
 
     /// extract_sitemap_links()
     pub fn extract_sitemap_links(&mut self) {
+        // self.content.encode("utf-8") fails on lone surrogates
+        if self.content.chars().any(crate::json::is_surrogate_char) {
+            self.encode_error = true;
+            return;
+        }
         let _scope = crate::dom::ArenaScope::new();
         let tree = match dom::parse_xml_recover(self.content.as_bytes()) {
             Some(t) => t,
@@ -213,6 +227,10 @@ pub fn parse_sitemap(content: &str, url: &str, target_lang: Option<&str>, extern
     sitemap.current_url = url.to_string();
     sitemap.content = pystr::lstrip_chars(content, LEADING_SPACE).to_string();
     sitemap.process();
+    if sitemap.encode_error {
+        // except UnicodeEncodeError: invalid Unicode in sitemap
+        return vec![];
+    }
     let mut all = sitemap.urls;
     all.extend(sitemap.sitemap_urls);
     filter_urls(&all, None)

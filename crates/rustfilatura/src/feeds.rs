@@ -11,7 +11,7 @@ use crate::utils::{document_base_url, load_html, safe_relative_url, HtmlInput};
 use crate::xpath::xpath_nodes;
 use std::sync::LazyLock;
 
-const FEED_TYPES: [&str; 19] = [
+pub const FEED_TYPES: [&str; 19] = [
     "application/atom",
     "application/atom+xml",
     "application/feed+json",
@@ -33,18 +33,18 @@ const FEED_TYPES: [&str; 19] = [
     "text/xml",
 ];
 
-static FEED_OPENING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<(feed|rss|\?xml)").unwrap());
-static CHAR_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&#?\w+;").unwrap());
-static RSS_ROOT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<(?:rss|(?:\w+:)?RDF)\b").unwrap());
-static FEED_ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<(?:[\w.-]+:)?(?:item|entry)\b").unwrap());
-static LINK_ATTRS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"<link\s+(?:[^>"']|"[^"]*"|'[^']*')*["']?/?>"#).unwrap());
-static LINK_ATTRIBUTES: LazyLock<Regex> =
+pub static FEED_OPENING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<(feed|rss|\?xml)").unwrap());
+pub static CHAR_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&#?\w+;").unwrap());
+pub static RSS_ROOT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<(?:rss|(?:\w+:)?RDF)\b").unwrap());
+pub static FEED_ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<(?:[\w.-]+:)?(?:item|entry)\b").unwrap());
+pub static LINK_ATTRS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"<link\s+(?:[^>"']|"[^"]*"|'[^']*')*["']?/?>"#).unwrap());
+pub static LINK_ATTRIBUTES: LazyLock<Regex> =
     LazyLock::new(|| Regex::with_flags(r#"\s([\w:-]+)\s*=\s*(["'])(.*?)\2"#, crate::pyre::S).unwrap());
-static LINK_ELEMENTS: LazyLock<Regex> = LazyLock::new(|| {
+pub static LINK_ELEMENTS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::with_flags(r"<link>(?:\s*)(?:<!\[CDATA\[)?(.+?)(?:\]\]>)?(?:\s*)</link>", crate::pyre::S).unwrap()
 });
-static BLACKLIST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bcomments\b|/wp-json/|[?&]rest_route=").unwrap());
-static LINK_VALIDATION_RE: LazyLock<Regex> = LazyLock::new(|| {
+pub static BLACKLIST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bcomments\b|/wp-json/|[?&]rest_route=").unwrap());
+pub static LINK_VALIDATION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\.(?:atom|rdf|rss|xml)$|\b(?:atom|rss)\b|\?type=100$|feeds/posts/default/?$|\?feed=(?:atom|rdf|rss|rss2)|feed$").unwrap()
 });
 

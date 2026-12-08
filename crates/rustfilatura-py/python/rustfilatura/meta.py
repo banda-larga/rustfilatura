@@ -6,6 +6,7 @@ import gc
 
 from . import _rustfilatura as _native
 from .deduplication import LRU_TEST, _vector_to_add, is_similar_domain
+from .downloads import _load_cookie_file
 from .readability_lxml import _attribute_weight
 from .utils import line_processing, return_printables_and_spaces, trim
 
@@ -39,6 +40,7 @@ def reset_caches() -> None:
     LRU_TEST.clear()
     _vector_to_add.cache_clear()
     _attribute_weight.cache_clear()
+    _load_cookie_file.cache_clear()
     # native caches (dates, URLs, charset detection, cookie files...)
     _native.reset_caches()
     # garbage collection
