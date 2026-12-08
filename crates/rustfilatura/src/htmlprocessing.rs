@@ -5,7 +5,7 @@ use crate::dom::{self, element, strip_elements, strip_tags, Method, Node, Tags};
 use crate::errors::Result;
 use crate::pystr;
 use crate::settings::{Document, Extractor, Focus, CUT_EMPTY_ELEMS, MANUALLY_CLEANED, MANUALLY_STRIPPED};
-use crate::utils::{image_src, safe_relative_url, textfilter, trim, LINK_FARM_RATIO};
+use crate::utils::{image_src, safe_relative_url, textfilter, trim, trim_owned, LINK_FARM_RATIO};
 use crate::xmlout::{delete_element, meta_items, remove_empty_elements, separates_inline};
 use crate::xpath::XPath;
 use std::collections::{HashMap, HashSet};
@@ -49,7 +49,7 @@ pub fn recover_math(tree: Node) -> Result<Node> {
     while let Some(el) = it.next() {
         let annotation = TEX_ANNOTATION_XPATH.nodes(el)?;
         let latex = if let Some(a) = annotation.first() {
-            trim(&a.text().unwrap_or_default())
+            trim_owned(a.text().unwrap_or_default())
         } else {
             trim(&el.get("alttext").unwrap_or_default())
         };
@@ -402,7 +402,7 @@ pub fn handle_textnode(elem: Node, options: &Extractor, comments_fix: bool, pres
     }
     if !comments_fix && elem.has_tag("lb") {
         if !preserve_spaces {
-            let t = trim(&elem.tail().unwrap_or_default());
+            let t = trim_owned(elem.tail().unwrap_or_default());
             elem.set_tail(if t.is_empty() { None } else { Some(&t) })?;
         }
         return Ok(Some(elem));
@@ -416,7 +416,7 @@ pub fn handle_textnode(elem: Node, options: &Extractor, comments_fix: bool, pres
         }
     }
     if !preserve_spaces {
-        let t = trim(&elem.text().unwrap_or_default());
+        let t = trim_owned(elem.text().unwrap_or_default());
         elem.set_text(if t.is_empty() { None } else { Some(&t) })?;
         if let Some(tail) = elem.tail().filter(|t| !t.is_empty()) {
             let t = trim(&tail);
@@ -434,8 +434,8 @@ pub fn process_node(elem: Node, options: &Extractor) -> Result<Option<Node>> {
     if elem.has_tag("done") || (elem.len() == 0 && !elem.has_text() && !elem.has_tail()) {
         return Ok(None);
     }
-    let t = trim(&elem.text().unwrap_or_default());
-    let tl = trim(&elem.tail().unwrap_or_default());
+    let t = trim_owned(elem.text().unwrap_or_default());
+    let tl = trim_owned(elem.tail().unwrap_or_default());
     elem.set_text(if t.is_empty() { None } else { Some(&t) })?;
     elem.set_tail(if tl.is_empty() { None } else { Some(&tl) })?;
     if !elem.has_tag("lb") && !elem.has_text() && elem.has_tail() && elem.len() == 0 {

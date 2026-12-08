@@ -155,10 +155,16 @@ fn has_invalid_xml_chars(b: &[u8]) -> bool {
 
 /// repair_faulty_html
 pub fn repair_faulty_html(htmlstring: String, beginning: &str) -> String {
+    repair_faulty_html_cow(std::borrow::Cow::Owned(htmlstring), beginning).into_owned()
+}
+
+/// repair_faulty_html, copying the document only when a repair changes it
+pub fn repair_faulty_html_cow<'a>(htmlstring: std::borrow::Cow<'a, str>, beginning: &str) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
     let mut htmlstring = htmlstring;
     // data = htmlstring.encode("ascii", "replace"): only ASCII bytes matter below
     if has_invalid_xml_chars(htmlstring.as_bytes()) {
-        htmlstring = INVALID_XML_CHARS.sub("", &htmlstring, 0);
+        htmlstring = Cow::Owned(INVALID_XML_CHARS.sub("", &htmlstring, 0));
     }
     // INVALID_XML_CHARREFS.search / .sub, with an exact hand-written scanner
     let spans = invalid_charref_spans(&htmlstring);
@@ -170,14 +176,19 @@ pub fn repair_faulty_html(htmlstring: String, beginning: &str) -> String {
             last = b;
         }
         out.push_str(&htmlstring[last..]);
-        htmlstring = out;
+        htmlstring = Cow::Owned(out);
     }
     if beginning.contains("doctype") {
-        let (firstline, rest) = match htmlstring.find('\n') {
-            Some(i) => (&htmlstring[..i], &htmlstring[i + 1..]),
-            None => (htmlstring.as_str(), ""),
+        let (firstline, rest, has_newline) = match htmlstring.find('\n') {
+            Some(i) => (&htmlstring[..i], &htmlstring[i + 1..], true),
+            None => (&htmlstring[..], "", false),
         };
-        htmlstring = format!("{}\n{}", DOCTYPE_TAG.sub("", firstline, 1), rest);
+        let cleaned = DOCTYPE_TAG.sub("", firstline, 1);
+        // firstline + "\n" + rest is the original text when nothing was removed and the
+        // newline existed: keep it as is
+        if !(has_newline && cleaned == firstline) {
+            htmlstring = Cow::Owned(format!("{}\n{}", cleaned, rest));
+        }
     }
     let head = pystr::prefix_chars(&htmlstring, 4096);
     let mut do_fix = false;
@@ -188,7 +199,7 @@ pub fn repair_faulty_html(htmlstring: String, beginning: &str) -> String {
         }
     }
     if do_fix {
-        htmlstring = FAULTY_HTML.sub("\\1>", &htmlstring, 1);
+        htmlstring = Cow::Owned(FAULTY_HTML.sub("\\1>", &htmlstring, 1));
     }
     htmlstring
 }
@@ -435,14 +446,15 @@ fn relocate_head_content(tree: Node) -> Result<()> {
 
 /// load_html(htmlobject, max_size)
 pub fn load_html(input: HtmlInput, max_size: Option<usize>) -> Result<Option<Node>> {
-    let text = match input {
+    // borrowed str input is only copied if a repair changes it
+    let text: std::borrow::Cow<'_, str> = match input {
         HtmlInput::Tree(n) => return Ok(Some(n)),
-        HtmlInput::Str(s) => s.to_string(),
-        HtmlInput::Bytes(b) => decode_file_bytes(b, max_size),
+        HtmlInput::Str(s) => std::borrow::Cow::Borrowed(s),
+        HtmlInput::Bytes(b) => std::borrow::Cow::Owned(decode_file_bytes(b, max_size)),
     };
     let beginning = pystr::lower(pystr::prefix_chars(&text, 50));
     let check_flag = is_dubious_html(&beginning);
-    let text = repair_faulty_html(text, &beginning);
+    let text = repair_faulty_html_cow(text, &beginning);
     let mut fallback_parse = false;
     let mut tree: Option<Node>;
     if HAS_XML_ENCODING.matches_at_start(&text) {
@@ -618,6 +630,12 @@ fn tree_nsmap_has(tree: Node, prefix: &str) -> bool {
 #[inline]
 pub fn trim(s: &str) -> String {
     pystr::trim(s)
+}
+
+/// trim() of an owned string (no copy when already normalized)
+#[inline]
+pub fn trim_owned(s: String) -> String {
+    pystr::trim_owned(s)
 }
 
 pub const PLACEHOLDER_IMAGES: [&str; 7] = ["blank", "dummy", "spacer", "placeholder", "pixel", "1x1", "transparent"];

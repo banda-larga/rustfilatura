@@ -9,7 +9,7 @@ use crate::settings::{
     Extractor, Focus, DEDUPE_SCAN_CAP, INLINE_CARRIED, INLINE_CONSUMING, INLINE_FORMATTABLE, MIN_DUPLICATE_LENGTH,
     TAG_CATALOG,
 };
-use crate::utils::{image_src, sanitize_tree, text_chars_test, trim, FORMATTING_PROTECTED, SPACING_PROTECTED};
+use crate::utils::{image_src, sanitize_tree, text_chars_test, trim, trim_owned, FORMATTING_PROTECTED, SPACING_PROTECTED};
 use crate::xmlout::{delete_element, separates_inline, strip_block_whitespace};
 use crate::xpaths_gen as xp;
 use std::collections::HashSet;
@@ -33,7 +33,7 @@ pub type TagSet = std::collections::BTreeSet<String>;
 
 /// _elem_text(element)
 pub fn elem_text(element: Node) -> String {
-    trim(&element.itertext_concat())
+    trim_owned(element.itertext_concat())
 }
 
 fn wraps_inline(element: Node) -> bool {

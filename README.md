@@ -1,6 +1,6 @@
 # rustfilatura
 
-**[trafilatura](https://github.com/adbar/trafilatura) 2.4.0, reimplemented in Rust: the same output, the same Python API, ~4× faster on one core and ~28× with all cores.**
+**[trafilatura](https://github.com/adbar/trafilatura) 2.4.0, reimplemented in Rust: the same output, the same Python API, ~4.5× faster on one core and ~30× with all cores.**
 
 rustfilatura is not "inspired by" trafilatura: it reproduces it. Every rule, XPath expression, regular expression, heuristic and
 threshold is ported, together with the parts of its dependencies that decide the output (lxml/libxml2 tree semantics,
@@ -32,24 +32,24 @@ extraction time, Apple M-series, Python 3.12.
 
 | System | Mode | Precision | Recall | Accuracy | F1 | Time (1 thread) | Identical output |
 |---|---|---|---|---|---|---|---|
-| trafilatura 2.4.0 (Python) | fallback | 0.908 | 0.948 | 0.926 | 0.928 | 11.27 s | (reference) |
-| **rustfilatura** | fallback | **0.908** | **0.948** | **0.926** | **0.928** | **2.70 s** | **990/990** vs 2.4.0 |
+| trafilatura 2.4.0 (Python) | fallback | 0.908 | 0.948 | 0.926 | 0.928 | 11.24 s | (reference) |
+| **rustfilatura** | fallback | **0.908** | **0.948** | **0.926** | **0.928** | **2.50 s** | **990/990** vs 2.4.0 |
 | trafilatura-rs (PyPI, Hexay) | fallback | 0.907 | 0.946 | 0.925 | 0.926 | 2.49 s | 980/990 vs 2.3.1 |
-| trafilatura 2.3.1 (Python) | fallback | 0.907 | 0.946 | 0.925 | 0.926 | 15.48 s | (reference) |
-| crate `trafilatura` (nchapman/trafilatura-rs) | fallback | 0.897 | 0.936 | 0.914 | 0.916 | 8.57 s | 3/990 vs 2.4.0 |
+| trafilatura 2.3.1 (Python) | fallback | 0.907 | 0.946 | 0.925 | 0.926 | 15.68 s | (reference) |
+| crate `trafilatura` (nchapman/trafilatura-rs) | fallback | 0.897 | 0.936 | 0.914 | 0.916 | 8.55 s | 3/990 vs 2.4.0 |
 | crate `rs-trafilatura` | default | 0.850 | 0.936 | 0.886 | 0.891 | 13.40 s | 2/990 vs 2.4.0 |
-| trafilatura 2.4.0 (Python) | fast | 0.908 | 0.936 | 0.921 | 0.922 | 9.00 s | (reference) |
-| **rustfilatura** | fast | **0.908** | **0.936** | **0.921** | **0.922** | **2.08 s** | **990/990** vs 2.4.0 |
+| trafilatura 2.4.0 (Python) | fast | 0.908 | 0.936 | 0.921 | 0.922 | 8.98 s | (reference) |
+| **rustfilatura** | fast | **0.908** | **0.936** | **0.921** | **0.922** | **1.96 s** | **990/990** vs 2.4.0 |
 | trafilatura-rs (PyPI, Hexay) | fast | 0.907 | 0.934 | 0.919 | 0.920 | 1.89 s | 990/990 vs 2.3.1 |
 | crate `trafilatura` (nchapman/trafilatura-rs) | fast | 0.903 | 0.920 | 0.911 | 0.911 | 5.19 s | 7/990 vs 2.4.0 |
 
-rustfilatura `extract_many` (all 10 cores, fallback): **0.40 s** for the 990 pages (28× trafilatura).
+rustfilatura `extract_many` (all 10 cores, fallback): **0.36 s** for the 990 pages (31× trafilatura).
 
 How the other ports compare:
 
 - **trafilatura-rs on PyPI** ([Hexay/trafilatura-rs](https://github.com/Hexay/trafilatura-rs)) is a close
   reproduction of trafilatura **2.3.1** (and 1.11): its quality is that of trafilatura 2.3.1, and its single-thread
-  extraction is ~8–10% faster than rustfilatura's (it runs 2.3.1's pipeline, not 2.4.0's). It covers the extraction functions (`extract`, `bare_extraction`,
+  extraction speed is on par with rustfilatura's (within ~4%; it runs 2.3.1's pipeline, not 2.4.0's). It covers the extraction functions (`extract`, `bare_extraction`,
   `baseline`, `html2txt`, `extract_metadata`, `find_date`) and runs them in Rust only next to the trafilatura/lxml
   versions it reproduces, falling back to Python trafilatura otherwise (e.g. with trafilatura 2.4.0 installed).
 - **The `trafilatura` crate** ([nchapman/trafilatura-rs](https://github.com/nchapman/trafilatura-rs), a port of
@@ -165,7 +165,8 @@ Output is identical in both modes.
   bytes/str are read in place; trees come back as lxml elements.
 
 Performance work: a bump-region allocator for libxml2 (see Memory modes) and a direct tree copier, mimalloc, DFA-only regex
-paths where captures are not needed, streaming text-length computations, zero-copy inputs. Details in
+paths where captures are not needed, single-pass text-length and whitespace checks, predicate filtering fused into
+the XPath axis walk, copy-on-write HTML repair, zero-copy inputs. Details in
 [NOTES.md](NOTES.md).
 
 ## License

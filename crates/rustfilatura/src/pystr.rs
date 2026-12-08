@@ -378,38 +378,80 @@ impl SplitLen {
             self.chars += 1;
         }
     }
+    /// Feed UTF-8 bytes (one pass, no allocation).
+    #[inline]
     pub fn push_bytes(&mut self, b: &[u8]) {
-        if b.is_ascii() {
-            // branch-free: count non-space bytes and space -> non-space transitions
-            // (Python whitespace in ASCII: \t \n \x0b \x0c \r \x1c-\x1f and space)
-            const WS: [u8; 128] = {
-                let mut t = [0u8; 128];
-                let mut i = 0;
-                while i < 128 {
-                    t[i] = matches!(i as u8, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | 0x1c..=0x1f) as u8;
-                    i += 1;
-                }
-                t
+        // lookahead past the end reads 0, which matches no continuation byte
+        self.feed(|i| if i < b.len() { b[i] } else { 0 }, b.len());
+    }
+
+    /// Feed a NUL-terminated UTF-8 buffer (libxml2 text) in one pass, without strlen.
+    ///
+    /// # Safety
+    /// `p` points to a NUL-terminated buffer.
+    #[inline]
+    pub unsafe fn push_cstr(&mut self, p: *const u8) {
+        // bytes are read in order and never past the terminator: a multi-byte lookahead stops
+        // at the first non-continuation byte, and the terminator is not one
+        self.feed(|i| *p.add(i), usize::MAX);
+    }
+
+    /// Core loop: `at(i)` yields byte i (0 = end for NUL-terminated input), `len` bounds slices.
+    #[inline(always)]
+    fn feed(&mut self, at: impl Fn(usize) -> u8, len: usize) {
+        // Python whitespace in ASCII: \t \n \x0b \x0c \r \x1c-\x1f and space
+        const WS: [u8; 128] = {
+            let mut t = [0u8; 128];
+            let mut i = 0;
+            while i < 128 {
+                t[i] = matches!(i as u8, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | 0x1c..=0x1f) as u8;
+                i += 1;
+            }
+            t
+        };
+        let mut prev_ws = (!self.in_token) as usize;
+        let (mut chars, mut tokens) = (0usize, 0usize);
+        let mut fed = false;
+        let mut i = 0usize;
+        while i < len {
+            let c = at(i);
+            if c == 0 && len == usize::MAX {
+                break;
+            }
+            let ws = if c < 0x80 {
+                WS[c as usize] as usize
+            } else if c < 0xC0 {
+                // continuation byte: part of the current character
+                i += 1;
+                continue;
+            } else {
+                // Python's non-ASCII whitespace: U+0085 U+00A0 U+1680 U+2000-U+200A U+2028 U+2029
+                // U+202F U+205F U+3000
+                (match c {
+                    0xC2 => matches!(at(i + 1), 0x85 | 0xA0),
+                    0xE1 => at(i + 1) == 0x9A && at(i + 2) == 0x80,
+                    0xE2 => match at(i + 1) {
+                        0x80 => matches!(at(i + 2), 0x80..=0x8A | 0xA8 | 0xA9 | 0xAF),
+                        0x81 => at(i + 2) == 0x9F,
+                        _ => false,
+                    },
+                    0xE3 => at(i + 1) == 0x80 && at(i + 2) == 0x80,
+                    _ => false,
+                }) as usize
             };
-            let mut prev_ws = (!self.in_token) as usize;
-            let (mut chars, mut tokens) = (0usize, 0usize);
-            for &c in b {
-                let ws = WS[c as usize] as usize;
-                chars += 1 - ws;
-                tokens += prev_ws & (1 - ws);
-                prev_ws = ws;
-            }
-            self.chars += chars;
-            self.tokens += tokens;
-            if !b.is_empty() {
-                self.in_token = prev_ws == 0;
-            }
-        } else {
-            for c in String::from_utf8_lossy(b).chars() {
-                self.push_char(c);
-            }
+            chars += 1 - ws;
+            tokens += prev_ws & (1 - ws);
+            prev_ws = ws;
+            fed = true;
+            i += 1;
+        }
+        self.chars += chars;
+        self.tokens += tokens;
+        if fed {
+            self.in_token = prev_ws == 0;
         }
     }
+
     pub fn push_str(&mut self, s: &str) {
         self.push_bytes(s.as_bytes());
     }
@@ -425,36 +467,78 @@ pub fn trim_len(s: &str) -> usize {
     st.len()
 }
 
-pub fn trim(s: &str) -> String {
+/// Is `s` already `" ".join(s.split())`? (no leading/trailing whitespace, whitespace only as
+/// single spaces) — one pass, Python's whitespace including the non-ASCII characters
+pub fn is_normalized(s: &str) -> bool {
     let b = s.as_bytes();
-    // Python whitespace in ASCII: \t \n \x0b \x0c \r \x1c-\x1f and space
+    let n = b.len();
+    if n == 0 {
+        return true;
+    }
+    let at = |i: usize| if i < n { b[i] } else { 0 };
+    let mut prev_space = true; // a leading space is not allowed
+    let mut i = 0;
+    while i < n {
+        let c = b[i];
+        if c < 0x80 {
+            if matches!(c, b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | 0x1c..=0x1f) {
+                return false;
+            }
+            if c == b' ' {
+                if prev_space {
+                    return false;
+                }
+                prev_space = true;
+            } else {
+                prev_space = false;
+            }
+        } else if c >= 0xC0 {
+            let ws = match c {
+                0xC2 => matches!(at(i + 1), 0x85 | 0xA0),
+                0xE1 => at(i + 1) == 0x9A && at(i + 2) == 0x80,
+                0xE2 => match at(i + 1) {
+                    0x80 => matches!(at(i + 2), 0x80..=0x8A | 0xA8 | 0xA9 | 0xAF),
+                    0x81 => at(i + 2) == 0x9F,
+                    _ => false,
+                },
+                0xE3 => at(i + 1) == 0x80 && at(i + 2) == 0x80,
+                _ => false,
+            };
+            if ws {
+                return false;
+            }
+            prev_space = false;
+        }
+        i += 1;
+    }
+    !prev_space // no trailing space
+}
+
+/// trim(s): `" ".join(s.split()).strip()`
+pub fn trim(s: &str) -> String {
+    if is_normalized(s) {
+        return s.to_string();
+    }
+    trim_slow(s)
+}
+
+/// trim() of an owned string: returned as is (no copy) when already normalized
+pub fn trim_owned(s: String) -> String {
+    if is_normalized(&s) {
+        return s;
+    }
+    trim_slow(&s)
+}
+
+fn trim_slow(s: &str) -> String {
     #[inline]
     fn ws(c: u8) -> bool {
         matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | 0x1c..=0x1f)
     }
     if s.is_ascii() {
-        // already normalized: no leading/trailing space, single spaces only
-        let mut clean = !b.first().map_or(false, |c| ws(*c)) && !b.last().map_or(false, |c| ws(*c));
-        if clean {
-            let mut prev_space = false;
-            for &c in b {
-                if ws(c) {
-                    if c != b' ' || prev_space {
-                        clean = false;
-                        break;
-                    }
-                    prev_space = true;
-                } else {
-                    prev_space = false;
-                }
-            }
-        }
-        if clean {
-            return s.to_string();
-        }
         let mut out: Vec<u8> = Vec::with_capacity(s.len());
         let mut pending_space = false;
-        for &c in b {
+        for &c in s.as_bytes() {
             if ws(c) {
                 pending_space = !out.is_empty();
             } else {
@@ -736,5 +820,75 @@ mod splitlines_tests {
         assert_eq!(prefix_chars("héllo", 2), "hé");
         assert_eq!(prefix_chars("hello", 3), "hel");
         assert_eq!(prefix_chars("hé", 5), "hé");
+    }
+}
+
+#[cfg(test)]
+mod splitlen_tests {
+    use super::*;
+
+    fn reference(s: &str) -> usize {
+        let tokens: Vec<&str> = s.split(is_space).filter(|t| !t.is_empty()).collect();
+        tokens.iter().map(|t| t.chars().count()).sum::<usize>() + tokens.len().saturating_sub(1)
+    }
+
+    #[test]
+    fn matches_split_join() {
+        let alphabet: Vec<char> = "ab é😀\t\n\r\x0b\x0c\x1c\x1f\u{85}\u{a0}\u{1680}\u{2000}\u{200a}\u{200b}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{1fff}\u{e000}x"
+            .chars()
+            .collect();
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        for _ in 0..200_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let n = (seed % 12) as usize;
+            let mut parts = Vec::new();
+            let mut st = SplitLen::default();
+            let mut whole = String::new();
+            for k in 0..n {
+                let c = alphabet[((seed >> (k * 5)) as usize) % alphabet.len()];
+                let mut piece = String::new();
+                piece.push(c);
+                if k % 3 == 0 {
+                    piece.push('y');
+                }
+                whole.push_str(&piece);
+                parts.push(piece);
+            }
+            // fed in pieces, through both entry points
+            for (k, p) in parts.iter().enumerate() {
+                if k % 2 == 0 {
+                    st.push_bytes(p.as_bytes());
+                } else {
+                    let c = std::ffi::CString::new(p.as_str()).unwrap();
+                    unsafe { st.push_cstr(c.as_ptr() as *const u8) };
+                }
+            }
+            assert_eq!(st.len(), reference(&whole), "{:?}", whole);
+            assert_eq!(trim_len(&whole), reference(&whole), "{:?}", whole);
+        }
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+
+    #[test]
+    fn trim_matches_split_join() {
+        let alphabet: Vec<char> = "ab é😀  \t\n\r\x0b\x0c\x1c\x1f\u{85}\u{a0}\u{1680}\u{2000}\u{200a}\u{200b}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{1fff}x".chars().collect();
+        let mut seed = 0x9E3779B97F4A7C15u64;
+        for _ in 0..200_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let n = (seed % 10) as usize;
+            let s: String = (0..n).map(|k| alphabet[((seed >> (k * 6)) as usize) % alphabet.len()]).collect();
+            let want = s.split(is_space).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
+            assert_eq!(trim(&s), want, "{:?}", s);
+            assert_eq!(trim_owned(s.clone()), want, "{:?}", s);
+            assert_eq!(is_normalized(&s), s == want, "{:?}", s);
+        }
     }
 }

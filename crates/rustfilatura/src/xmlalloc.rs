@@ -16,7 +16,7 @@
 //! Objects that outlive an extraction (compiled libxml2 XPath expressions and their contexts,
 //! libxml2's per-thread state) must be created with `outside_arena`.
 
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::os::raw::{c_char, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,12 +57,7 @@ static POISON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env:
 struct Region {
     /// (pointer, capacity) of every chunk; `chunks[idx]` is the current one.
     chunks: Vec<(*mut u8, usize)>,
-    /// lowest chunk start / highest chunk end: quick rejection in `in_region`
-    lo: usize,
-    hi: usize,
     idx: usize,
-    cur: *mut u8,
-    end: *mut u8,
     /// Number of active arena scopes on this thread.
     depth: usize,
     /// The outermost active scope uses the bump region.
@@ -73,14 +68,49 @@ struct Region {
 
 impl Region {
     fn update_bounds(&mut self) {
-        self.lo = self.chunks.iter().map(|&(c, _)| c as usize).min().unwrap_or(usize::MAX);
-        self.hi = self.chunks.iter().map(|&(c, cap)| c as usize + cap).max().unwrap_or(0);
+        HOT.with(|h| {
+            h.lo.set(self.chunks.iter().map(|&(c, _)| c as usize).min().unwrap_or(usize::MAX));
+            h.hi.set(self.chunks.iter().map(|&(c, cap)| c as usize + cap).max().unwrap_or(0));
+        });
     }
 
     #[inline]
     fn contains(&self, p: usize) -> bool {
-        p >= self.lo && p < self.hi && self.chunks.iter().any(|&(c, cap)| p >= c as usize && p < c as usize + cap)
+        self.chunks.iter().any(|&(c, cap)| p >= c as usize && p < c as usize + cap)
     }
+
+    /// recompute the hot-path flag
+    fn sync_active(&self) {
+        let active = self.depth > 0 && self.bump && self.paused == 0;
+        HOT.with(|h| h.active.set(active));
+    }
+}
+
+/// Per-thread state read on every libxml2 allocation; no destructor, so access is a plain
+/// thread-local load (the chunk list, which owns memory, lives in `Region`).
+struct Hot {
+    /// bump-allocating now: inside a fast-mode scope and not paused
+    active: Cell<bool>,
+    cur: Cell<*mut u8>,
+    end: Cell<*mut u8>,
+    /// start of the current chunk: frees of recent blocks are recognized without a scan
+    chunk: Cell<usize>,
+    /// lowest chunk start / highest chunk end: quick rejection of general blocks
+    lo: Cell<usize>,
+    hi: Cell<usize>,
+}
+
+thread_local! {
+    static HOT: Hot = const {
+        Hot {
+            active: Cell::new(false),
+            cur: Cell::new(ptr::null_mut()),
+            end: Cell::new(ptr::null_mut()),
+            chunk: Cell::new(0),
+            lo: Cell::new(usize::MAX),
+            hi: Cell::new(0),
+        }
+    };
 }
 
 impl Drop for Region {
@@ -94,7 +124,7 @@ impl Drop for Region {
 
 thread_local! {
     static REGION: UnsafeCell<Region> = const {
-        UnsafeCell::new(Region { chunks: Vec::new(), lo: usize::MAX, hi: 0, idx: 0, cur: ptr::null_mut(), end: ptr::null_mut(), depth: 0, bump: false, paused: 0 })
+        UnsafeCell::new(Region { chunks: Vec::new(), idx: 0, depth: 0, bump: false, paused: 0 })
     };
 }
 
@@ -118,6 +148,7 @@ pub(crate) fn enter_scope() -> bool {
             }
         }
         r.depth += 1;
+        r.sync_active();
         r.bump
     })
     .unwrap_or(false)
@@ -127,6 +158,10 @@ pub(crate) fn enter_scope() -> bool {
 pub(crate) fn leave_scope() {
     let reset = with_region(|r| {
         r.depth -= 1;
+        if r.depth == 0 {
+            // stop bump-allocating before resetting (xmlResetLastError frees into the region)
+            HOT.with(|h| h.active.set(false));
+        }
         r.depth == 0 && r.bump
     })
     .unwrap_or(false);
@@ -152,10 +187,14 @@ pub(crate) fn leave_scope() {
                 }
             });
             r.idx = 0;
-            r.cur = ptr::null_mut();
-            r.end = ptr::null_mut();
+            HOT.with(|h| {
+                h.cur.set(ptr::null_mut());
+                h.end.set(ptr::null_mut());
+                h.chunk.set(0);
+            });
             r.bump = false;
             r.update_bounds();
+            r.sync_active();
         });
     }
 }
@@ -167,11 +206,17 @@ pub(crate) fn bump_active() -> bool {
 
 /// Run `f` with libxml2 allocations going to the general allocator (long-lived objects).
 pub fn outside_arena<R>(f: impl FnOnce() -> R) -> R {
-    with_region(|r| r.paused += 1);
+    with_region(|r| {
+        r.paused += 1;
+        r.sync_active();
+    });
     struct Resume;
     impl Drop for Resume {
         fn drop(&mut self) {
-            with_region(|r| r.paused -= 1);
+            with_region(|r| {
+                r.paused -= 1;
+                r.sync_active();
+            });
         }
     }
     let _resume = Resume;
@@ -191,38 +236,59 @@ unsafe fn header(p: *mut c_void) -> (*mut u8, usize, usize) {
     (base, (base as *const usize).read(), (base as *const usize).add(1).read())
 }
 
-unsafe fn bump_alloc(r: &mut Region, size: usize) -> *mut c_void {
+/// Bump allocation; None when the region cannot serve it (then the general allocator does).
+#[inline]
+unsafe fn bump_alloc(size: usize) -> Option<*mut c_void> {
     let need = (size + HDR + ALIGN - 1) & !(ALIGN - 1);
-    if r.cur.is_null() || (r.end as usize) - (r.cur as usize) < need {
-        // next retained chunk that fits, else a new one
-        let start = if r.cur.is_null() { 0 } else { r.idx + 1 };
-        let found = (start..r.chunks.len()).find(|&i| r.chunks[i].1 >= need);
-        let i = match found {
-            Some(i) => {
-                // keep chunk order simple: move the fitting one to `start`
-                r.chunks.swap(start, i);
-                start
-            }
-            None => {
-                let cap = need.max(CHUNK);
-                let c = std::alloc::alloc(chunk_layout(cap));
-                if c.is_null() {
-                    return ptr::null_mut();
-                }
-                let at = start.min(r.chunks.len());
-                r.chunks.insert(at, (c, cap));
-                r.update_bounds();
-                REGIONS_EXIST.store(true, Ordering::Relaxed);
-                at
-            }
-        };
-        r.idx = i;
-        r.cur = r.chunks[i].0;
-        r.end = r.cur.add(r.chunks[i].1);
+    let fast = HOT.with(|h| {
+        if !h.active.get() {
+            return Some(None);
+        }
+        let cur = h.cur.get();
+        if !cur.is_null() && (h.end.get() as usize) - (cur as usize) >= need {
+            h.cur.set(cur.add(need));
+            return Some(Some(write_header(cur, size, TAG_ARENA)));
+        }
+        None
+    });
+    match fast {
+        Some(r) => r,
+        None => with_region(|r| next_chunk(r, need)).flatten().map(|base| write_header(base, size, TAG_ARENA)),
     }
-    let base = r.cur;
-    r.cur = r.cur.add(need);
-    write_header(base, size, TAG_ARENA)
+}
+
+/// Switch to the next retained chunk that fits `need` bytes, or a new one; returns the block.
+unsafe fn next_chunk(r: &mut Region, need: usize) -> Option<*mut u8> {
+    let started = HOT.with(|h| !h.cur.get().is_null());
+    let start = if started { r.idx + 1 } else { 0 };
+    let found = (start..r.chunks.len()).find(|&i| r.chunks[i].1 >= need);
+    let i = match found {
+        Some(i) => {
+            // keep chunk order simple: move the fitting one to `start`
+            r.chunks.swap(start, i);
+            start
+        }
+        None => {
+            let cap = need.max(CHUNK);
+            let c = std::alloc::alloc(chunk_layout(cap));
+            if c.is_null() {
+                return None;
+            }
+            let at = start.min(r.chunks.len());
+            r.chunks.insert(at, (c, cap));
+            r.update_bounds();
+            REGIONS_EXIST.store(true, Ordering::Relaxed);
+            at
+        }
+    };
+    r.idx = i;
+    let (c, cap) = r.chunks[i];
+    HOT.with(|h| {
+        h.cur.set(c.add(need));
+        h.end.set(c.add(cap));
+        h.chunk.set(c as usize);
+    });
+    Some(c)
 }
 
 #[inline]
@@ -252,7 +318,23 @@ unsafe fn sys_realloc(p: *mut c_void, size: usize) -> *mut c_void {
 /// Is `p` a block of this thread's bump region?
 #[inline]
 fn in_region(p: *mut c_void) -> bool {
-    REGIONS_EXIST.load(Ordering::Relaxed) && with_region(|r| r.contains(p as usize)).unwrap_or(false)
+    if !REGIONS_EXIST.load(Ordering::Relaxed) {
+        return false;
+    }
+    let p = p as usize;
+    let quick = HOT.with(|h| {
+        if p < h.lo.get() || p >= h.hi.get() {
+            Some(false)
+        } else if h.chunk.get() != 0 && p >= h.chunk.get() && p < h.end.get() as usize {
+            Some(true)
+        } else {
+            None
+        }
+    });
+    match quick {
+        Some(v) => v,
+        None => with_region(|r| r.contains(p)).unwrap_or(false),
+    }
 }
 
 /// for the C shim (trs_set_region_check)
@@ -264,9 +346,9 @@ pub(crate) unsafe extern "C" fn x_malloc(size: usize) -> *mut c_void {
     if BUMP_SCOPES.load(Ordering::Relaxed) == 0 {
         return sys_malloc(size);
     }
-    match with_region(|r| if r.depth > 0 && r.bump && r.paused == 0 { bump_alloc(r, size) } else { ptr::null_mut() }) {
-        Some(p) if !p.is_null() => p,
-        _ => sys_malloc(size),
+    match bump_alloc(size) {
+        Some(p) => p,
+        None => sys_malloc(size),
     }
 }
 

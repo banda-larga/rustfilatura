@@ -324,7 +324,7 @@ fn spaced_text(element: Node) -> Result<String> {
             None => " ".to_string(),
         }))?;
     }
-    Ok(pystr::trim(&element.text_content()))
+    Ok(pystr::trim_owned(element.text_content()))
 }
 
 /// Length of `" ".join(text.split())` computed incrementally.

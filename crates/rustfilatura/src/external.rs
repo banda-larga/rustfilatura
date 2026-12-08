@@ -8,7 +8,7 @@ use crate::main_extractor::handle_image;
 use crate::pystr;
 use crate::readability::Readability;
 use crate::settings::{Extractor, Focus};
-use crate::utils::trim;
+use crate::utils::{trim, trim_owned};
 use crate::xmlout::{delete_element, TEI_VALID_TAGS};
 use crate::xpaths_gen::OVERALL_DISCARD_XPATH;
 use std::collections::HashSet;
@@ -92,7 +92,7 @@ pub fn compare_extraction(tree: Node, body: Node, text: String, options: &Extrac
     }
     let temppost_algo = try_readability(raw_tree)?;
     crate::dom::release_since(mark, &[temppost_algo, body]);
-    let algo_text = trim(&temppost_algo.tostring(Method::Text, Some("utf-8"), false, true));
+    let algo_text = trim_owned(temppost_algo.tostring(Method::Text, Some("utf-8"), false, true));
     let len_algo = pystr::len(&algo_text);
     let mut use_readability = prefer_readability(body, temppost_algo, &algo_text, len_text, len_algo, options)?;
     if use_readability {
@@ -190,7 +190,7 @@ pub fn justext_rescue(tree: Node, options: &Extractor) -> Result<(Node, String)>
 /// sanitize_tree(tree, options) (external.py)
 pub fn sanitize_tree(tree: Node, options: &Extractor) -> Result<(Node, String)> {
     let cleaned = convert_markup(tree_cleaning(tree, options)?, options)?;
-    let t = trim(&cleaned.itertext_join(" "));
+    let t = trim_owned(cleaned.itertext_join(" "));
     Ok((cleaned, t))
 }
 

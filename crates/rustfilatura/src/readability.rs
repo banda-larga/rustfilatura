@@ -4,7 +4,7 @@ use crate::dom::{Method, Node, Tags};
 use crate::errors::Result;
 use crate::lazy_re;
 use crate::pystr;
-use crate::utils::trim;
+use crate::utils::trim_owned;
 use std::collections::HashMap;
 
 lazy_re!(DOT_SPACE, r"\.( |$)");
@@ -149,7 +149,7 @@ impl Readability {
                 Some(p) => p,
             };
             let grand_parent_node = parent_node.parent();
-            let elem_text = trim(&elem.text_content());
+            let elem_text = trim_owned(elem.text_content());
             let elem_text_len = pystr::len(&elem_text);
             if elem_text_len < self.min_text_length {
                 continue;

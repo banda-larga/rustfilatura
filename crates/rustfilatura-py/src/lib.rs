@@ -125,7 +125,8 @@ fn opt_str_to_py(py: Python<'_>, s: &Option<String>) -> PyResult<PyObject> {
 
 // --- inputs ----------------------------------------------------------------------------------------
 
-/// GIL-free view of the accepted inputs. Bytes and ASCII str are read in place (no copy):
+/// GIL-free view of the accepted inputs. Bytes and str (ASCII in place, otherwise its UTF-8
+/// encoding) are read without a further copy:
 /// the object is kept alive by a strong reference and both are immutable. Other str values
 /// are converted to UTF-8, eagerly or (batch API) just before processing.
 enum OwnedInput {
@@ -167,6 +168,13 @@ fn convert_input_mode(obj: &Bound<'_, PyAny>, lazy: bool) -> PyResult<OwnedInput
         }
         if lazy {
             return Ok(OwnedInput::LazyStr(s.clone().unbind()));
+        }
+        // non-ASCII: borrow the UTF-8 of a temporary bytes object (lone surrogates make the
+        // encoding fail and take the converting path)
+        if let Ok(b) = s.encode_utf8() {
+            let data = b.as_bytes();
+            let (ptr, len) = (data.as_ptr(), data.len());
+            return Ok(OwnedInput::Borrowed { _owner: b.into_any().unbind(), ptr, len, is_str: true });
         }
         return Ok(OwnedInput::Str(py_to_string(obj)?));
     }

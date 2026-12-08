@@ -51,6 +51,33 @@ struct Step {
     axis: Axis,
     test: NodeTest,
     preds: Vec<Expr>,
+    /// number of leading predicates independent of the context position and size: they are
+    /// applied while walking the axis instead of on materialized node lists
+    fused: usize,
+}
+
+impl Step {
+    fn new(axis: Axis, test: NodeTest, preds: Vec<Expr>) -> Step {
+        let fused = preds.iter().take_while(|p| !is_positional_compiled(p) && !mentions_position(p)).count();
+        Step { axis, test, preds, fused }
+    }
+}
+
+/// does the expression read position() or last() anywhere (conservatively, also inside
+/// nested predicates)?
+fn mentions_position(e: &Expr) -> bool {
+    match e {
+        Expr::Func(n, args) => n == "position" || n == "last" || args.iter().any(mentions_position),
+        Expr::Bin(_, a, b) => mentions_position(a) || mentions_position(b),
+        Expr::Neg(a) => mentions_position(a),
+        Expr::Union(v) => v.iter().any(mentions_position),
+        Expr::Path(_, steps) => steps.iter().any(|st| st.preds.iter().any(mentions_position)),
+        Expr::Filter(p, preds, steps) => {
+            mentions_position(p) || preds.iter().any(mentions_position) || steps.iter().any(|st| st.preds.iter().any(mentions_position))
+        }
+        Expr::ReTest(a, _) => mentions_position(a),
+        Expr::Literal(_) | Expr::Number(_) | Expr::Attr(_) | Expr::AttrUnion(_) | Expr::SelfName(_) => false,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -563,11 +590,11 @@ impl<'a> Parser<'a> {
         match self.peek()? {
             Tok::Dot => {
                 self.i += 1;
-                return Some(Step { axis: Axis::SelfAxis, test: NodeTest::NodeType, preds: vec![] });
+                return Some(Step::new(Axis::SelfAxis, NodeTest::NodeType, vec![]));
             }
             Tok::DDot => {
                 self.i += 1;
-                return Some(Step { axis: Axis::Parent, test: NodeTest::NodeType, preds: vec![] });
+                return Some(Step::new(Axis::Parent, NodeTest::NodeType, vec![]));
             }
             _ => {}
         }
@@ -628,7 +655,7 @@ impl<'a> Parser<'a> {
         while self.peek() == Some(&Tok::LBr) {
             preds.push(self.predicate()?);
         }
-        Some(Step { axis, test, preds })
+        Some(Step::new(axis, test, preds))
     }
     fn predicate(&mut self) -> Option<Expr> {
         self.expect(Tok::LBr)?;
@@ -639,7 +666,7 @@ impl<'a> Parser<'a> {
 }
 
 fn dos_step() -> Step {
-    Step { axis: Axis::DescendantOrSelf, test: NodeTest::NodeType, preds: vec![] }
+    Step::new(Axis::DescendantOrSelf, NodeTest::NodeType, vec![])
 }
 
 const SUPPORTED_FUNCS: &[(&str, usize, usize)] = &[
@@ -1492,8 +1519,22 @@ impl Eval {
                     axis_nodes(step.axis, &step.test, n, &mut out, c.doc as P);
                 } else {
                     let mut cand = Vec::new();
-                    axis_nodes(step.axis, &step.test, n, &mut cand, c.doc as P);
-                    for p in &step.preds {
+                    let (fused, rest) = step.preds.split_at(step.fused);
+                    if fused.is_empty() {
+                        axis_nodes(step.axis, &step.test, n, &mut cand, c.doc as P);
+                    } else {
+                        // position-independent predicates filter during the walk (same nodes,
+                        // same order as applying them one after the other on lists)
+                        let doc = c.doc;
+                        axis_walk(step.axis, &step.test, n, c.doc as P, &mut |m| {
+                            let ctx = Ctx { node: m, pos: 0, size: 0, doc };
+                            if fused.iter().all(|p| self.eval_bool(p, &ctx)) {
+                                cand.push(m);
+                            }
+                            true
+                        });
+                    }
+                    for p in rest {
                         cand = self.apply_pred(&cand, p, c.doc);
                     }
                     out.extend(cand);

@@ -4,7 +4,7 @@ use crate::dom::Node;
 use crate::lazy_re;
 use crate::pystr;
 use crate::settings::{Dedup, Extractor, LRU_SIZE};
-use crate::utils::trim;
+use crate::utils::trim_owned;
 use blake2::digest::{Update, VariableOutput};
 use blake2::Blake2bVar;
 use indexmap::IndexMap;
@@ -80,7 +80,7 @@ pub static LRU_TEST: LazyLock<Arc<LruCache>> = LazyLock::new(|| Arc::new(LruCach
 
 /// duplicate_test(element, options)
 pub fn duplicate_test(element: Node, options: &Extractor) -> bool {
-    let teststring = trim(&element.itertext_join(" "));
+    let teststring = trim_owned(element.itertext_join(" "));
     let lru: Arc<LruCache> = match &options.dedup {
         Dedup::Cache(c) => c.clone(),
         _ => LRU_TEST.clone(),

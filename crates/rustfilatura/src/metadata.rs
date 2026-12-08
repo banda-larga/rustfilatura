@@ -11,7 +11,7 @@ use crate::json_metadata::{extract_json, extract_json_parse_error, normalize_aut
 use crate::lazy_re;
 use crate::pystr;
 use crate::settings::{set_date_params, DateParams, Document};
-use crate::utils::{language_code, line_processing, load_html, trim, HtmlInput, HTML_STRIP_TAGS};
+use crate::utils::{language_code, line_processing, load_html, trim, trim_owned, HtmlInput, HTML_STRIP_TAGS};
 use crate::xpath::XPath;
 use crate::xpaths_gen as xp;
 use std::sync::LazyLock;
@@ -421,7 +421,7 @@ fn examine_meta(tree: Node) -> Result<(MetaDoc, Option<String>)> {
 /// extract_metainfo(tree, expressions, len_limit)
 fn extract_metainfo_nodes(results: Vec<Node>, len_limit: usize) -> Option<String> {
     for elem in results {
-        let content = trim(&elem.itertext_join(" "));
+        let content = trim_owned(elem.itertext_join(" "));
         let l = pystr::len(&content);
         if !content.is_empty() && 2 < l && l < len_limit {
             return Some(content);
@@ -433,7 +433,7 @@ fn extract_metainfo_nodes(results: Vec<Node>, len_limit: usize) -> Option<String
 /// examine_title_element(tree) -> (title, first, second)
 fn examine_title_element(tree: Node) -> (String, Option<String>, Option<String>) {
     if let Some(t) = tree.find(".//head//title") {
-        let title = trim(&t.text_content());
+        let title = trim_owned(t.text_content());
         if let Some((a, b)) = split_title(&title) {
             return (title, Some(a), Some(b));
         }

@@ -1172,7 +1172,7 @@ impl Node {
                 let t = (*n).type_;
                 if t == x::XML_TEXT_NODE || t == x::XML_CDATA_SECTION_NODE {
                     if !(*n).content.is_null() {
-                        st.push_bytes(CStr::from_ptr((*n).content as *const c_char).to_bytes());
+                        st.push_cstr((*n).content as *const u8);
                     }
                 } else if t == x::XML_ENTITY_REF_NODE {
                     // entity content: let libxml2 resolve it

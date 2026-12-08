@@ -238,3 +238,18 @@ Test corpora: `ref/trafilatura/tests/cache` (117 html), `ref/trafilatura/tests/e
   suites all identical with poisoning on.
 - Eval set (990 pages, 1 thread): fallback 3.18 -> 2.70 s, fast 2.38 -> 2.08 s (Hexay's 2.3.1 port: 2.49 / 1.89 s);
   extract_many 0.54 -> 0.40 s. Corpus: txt 2.9 s, json+metadata 5.2 s, small page 47 us; low mode ~15-20% slower.
+
+### 2026-12-08 (cont.) small optimizations
+- SplitLen::push_cstr: Node::trimmed_text_len reads libxml2 text once (no strlen, no is_ascii pass, no lossy
+  UTF-8 copy); Python's non-ASCII whitespace recognized from its UTF-8 bytes. Fuzz test against split/join
+  (200k strings, both entry points) and h2tcheck (866,921 elements): 0 mismatches.
+- pystr::is_normalized (one Unicode-aware pass) + trim_owned: trim() of a freshly built string returns it without
+  a copy when already normalized (13 call sites).
+- fastxpath: leading predicates that do not depend on position()/last() are evaluated during the axis walk
+  instead of on materialized candidate lists (Step::fused). RUSTFILATURA_XPATH_CHECK=1 over 6 configs: 0 mismatches.
+- load_html: repair_faulty_html_cow copies the document only when a repair changes it (str input stays borrowed).
+- Python binding: non-ASCII str input borrows the UTF-8 of a temporary bytes object (one copy instead of two).
+- xmlalloc: hot-path state (active flag, bump pointer, current chunk, bounds) in a destructor-free thread-local;
+  frees of blocks of the current chunk are recognized without scanning the chunk list.
+- Eval set (990 pages, 1 thread): fallback 2.70 -> 2.50 s, fast 2.08 -> 1.96 s, extract_many 0.40 -> 0.36 s.
+  Corpus matrix (8 configs x both memory modes, region poisoning on), pyapi_test (both modes), cargo tests: identical.
