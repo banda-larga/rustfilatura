@@ -74,6 +74,10 @@ for p in paths:
     b = results(rustfilatura, data)
     for name in sorted(set(a) | set(b)):
         if a.get(name) != b.get(name):
+            if name not in fails:
+                x, y = json.dumps(a.get(name), ensure_ascii=True), json.dumps(b.get(name), ensure_ascii=True)
+                i = next((i for i, (c, d) in enumerate(zip(x, y)) if c != d), min(len(x), len(y)))
+                print("first difference", name, p, "at", i, "\n   want:", x[max(0, i - 80):i + 120], "\n   got: ", y[max(0, i - 80):i + 120])
             fails.setdefault(name, []).append(p)
 if mode == "save":
     with open(ref_file, "w", encoding="utf-8") as f:
