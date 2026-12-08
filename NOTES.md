@@ -282,3 +282,18 @@ Test corpora: `ref/trafilatura/tests/cache` (117 html), `ref/trafilatura/tests/e
 - Eval set (990 pages, 1 thread): fallback 2.50 -> 2.11 s, fast 1.96 -> 1.61 s (Hexay's 2.3.1 port: 2.48 / 1.89 s);
   extract_many 0.36 -> 0.32 s. All checks identical (corpus matrix x both modes with every check mode on,
   pyapi_test both modes, extract_many and Python-threaded extract vs trafilatura, unit tests).
+
+### 2026-12-08 (cont.) API completeness audit with trafilatura's own test suite
+- Public names of all 21 modules compared: every `__all__` name present, all shared signatures identical.
+- trafilatura's tests (git checkout, slightly newer than the 2.4.0 release: 104 fail on the release itself) run
+  with `trafilatura` aliased to `rustfilatura`. Fixed what they found:
+  - native LRUCache now has trafilatura's full API: increment, maxsize, cache (OrderedDict snapshot), always-true
+    bool, pickling/copying, ValueError for maxsize < 1; native extraction uses a reassigned
+    deduplication.LRU_TEST (trafilatura reads it at call time);
+  - in-place changes to MANUALLY_CLEANED / MANUALLY_STRIPPED / CUT_EMPTY_ELEMS (htmlprocessing's objects, as
+    trafilatura reads them) reach the native pipeline (Extractor.tag_lists; one cached comparison per call);
+  - meta.reset_caches clears the Python lru caches of the shipped modules too, and exposes trafilatura's names.
+- Remaining differences are by design: 10 tests monkeypatch internals of native code (LANGID_FLAG,
+  _recall_retry, justext_rescue, trafilatura_sequence); 428 network tests error because their fixture patches
+  downloads._send_urllib_request (the native client is covered by tests/ against local servers); 5 test modules
+  import private helpers/constants of native modules and cannot be collected.

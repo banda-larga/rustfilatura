@@ -227,6 +227,17 @@ pub struct Extractor {
     pub date_params: DateParams,
     pub author_blacklist: Vec<String>,
     pub url_blacklist: Vec<String>,
+    /// MANUALLY_CLEANED / MANUALLY_STRIPPED / CUT_EMPTY_ELEMS as modified by the user (trafilatura
+    /// reads the module-level collections at call time); None: the defaults
+    pub tag_lists: Option<Arc<TagLists>>,
+}
+
+/// User versions of the tag collections of trafilatura.settings
+#[derive(Clone, Debug, PartialEq)]
+pub struct TagLists {
+    pub cleaned: Vec<String>,
+    pub stripped: Vec<String>,
+    pub cut_empty: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -370,6 +381,7 @@ impl Extractor {
             source,
             format: output_format,
             config,
+            tag_lists: None,
         })
     }
 }

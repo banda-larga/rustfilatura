@@ -86,8 +86,20 @@ const UNDO_MAX_WORDS: usize = 50;
 /// tree_cleaning(tree, options)
 pub fn tree_cleaning(tree: Node, options: &Extractor) -> Result<Node> {
     recover_math(tree)?;
-    let mut cleaning_list: Vec<&str> = MANUALLY_CLEANED.to_vec();
-    let mut stripping_list: Vec<&str> = MANUALLY_STRIPPED.to_vec();
+    // set(MANUALLY_CLEANED), set(MANUALLY_STRIPPED): the user's versions when modified
+    fn unique<'a>(v: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+        let mut out: Vec<&str> = Vec::new();
+        for t in v {
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        out
+    }
+    let (mut cleaning_list, mut stripping_list): (Vec<&str>, Vec<&str>) = match options.tag_lists.as_deref() {
+        Some(l) => (unique(l.cleaned.iter().map(|s| s.as_str())), unique(l.stripped.iter().map(|s| s.as_str()))),
+        None => (MANUALLY_CLEANED.to_vec(), MANUALLY_STRIPPED.to_vec()),
+    };
     let clean_forms = cleaning_list.contains(&"form");
     cleaning_list.retain(|t| *t != "form");
     if !options.tables {
@@ -213,14 +225,25 @@ pub fn tree_cleaning(tree: Node, options: &Extractor) -> Result<Node> {
     if clean_forms {
         handle_forms(tree)?;
     }
-    prune_html(tree, options.focus)
+    match options.tag_lists.as_deref() {
+        Some(l) => {
+            let cut: Vec<&str> = l.cut_empty.iter().map(|s| s.as_str()).collect();
+            prune_html_with(tree, options.focus, &cut)
+        }
+        None => prune_html(tree, options.focus),
+    }
 }
 
 /// prune_html(tree, focus)
 pub fn prune_html(tree: Node, focus: Focus) -> Result<Node> {
+    prune_html_with(tree, focus, CUT_EMPTY_ELEMS)
+}
+
+/// prune_html with a given CUT_EMPTY_ELEMS
+pub fn prune_html_with(tree: Node, focus: Focus, cut_empty_elems: &[&str]) -> Result<Node> {
     let tails = focus != Focus::Precision;
     let elems: Vec<Node> =
-        tree.iter_descendants(Tags::Names(CUT_EMPTY_ELEMS)).filter(|e| e.text().is_none() && e.len() == 0).collect();
+        tree.iter_descendants(Tags::Names(cut_empty_elems)).filter(|e| e.text().is_none() && e.len() == 0).collect();
     for e in elems {
         delete_element(e, tails)?;
     }

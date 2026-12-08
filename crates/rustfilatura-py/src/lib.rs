@@ -253,23 +253,69 @@ struct PyLruCache {
 impl PyLruCache {
     #[new]
     #[pyo3(signature = (maxsize = 128))]
-    fn new(py: Python<'_>, maxsize: usize) -> PyResult<Self> {
-        Ok(PyLruCache { inner: Arc::new(LruCache::new(maxsize).map_err(|e| to_py_err(py, e))?) })
+    fn new(maxsize: i64) -> PyResult<Self> {
+        if maxsize < 1 {
+            return Err(PyValueError::new_err("maxsize must be at least 1"));
+        }
+        let inner = LruCache::new(maxsize as usize).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(PyLruCache { inner: Arc::new(inner) })
     }
+    /// Retrieve a value from the cache, or -1 if the key is absent.
     fn get(&self, key: &str) -> i64 {
         self.inner.get(key)
     }
+    /// Store a given key in the cache, evicting the oldest entry if full.
     fn put(&self, key: &str, value: i64) {
         self.inner.put(key, value)
     }
+    /// Increment the stored count, return the previous count or -1.
+    fn increment(&self, key: &str) -> i64 {
+        self.inner.increment(key)
+    }
+    /// Delete all cache content.
     fn clear(&self) {
         self.inner.clear()
+    }
+    #[getter]
+    fn maxsize(&self) -> usize {
+        self.inner.maxsize
+    }
+    /// Snapshot of the contents as an OrderedDict, oldest first (trafilatura's `cache`
+    /// attribute; changes to the snapshot do not reach the cache).
+    #[getter]
+    fn cache<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let od = py.import("collections")?.getattr("OrderedDict")?.call0()?;
+        for (k, v) in self.inner.items() {
+            od.set_item(k, v)?;
+        }
+        Ok(od)
+    }
+    /// Always true, even when empty: instances passed as dedup option enable deduplication.
+    fn __bool__(&self) -> bool {
+        true
     }
     fn __len__(&self) -> usize {
         self.inner.len()
     }
     fn items(&self) -> Vec<(String, i64)> {
         self.inner.items()
+    }
+    /// Pickling and copying: maxsize and contents (a copy, as in trafilatura).
+    fn __getstate__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("maxsize", self.inner.maxsize)?;
+        d.set_item("cache", self.cache(py)?)?;
+        Ok(d)
+    }
+    fn __setstate__(&mut self, state: &Bound<'_, PyDict>) -> PyResult<()> {
+        let maxsize: i64 = get(state, "maxsize")?.extract()?;
+        let fresh = Self::new(maxsize)?;
+        for item in get(state, "cache")?.call_method0("items")?.try_iter()? {
+            let (k, v): (String, i64) = item?.extract()?;
+            fresh.inner.put(&k, v);
+        }
+        self.inner = fresh.inner;
+        Ok(())
     }
 }
 
@@ -296,6 +342,64 @@ struct OptsSpec {
     date_params: DateParams,
     author_blacklist: Vec<String>,
     url_blacklist: Vec<String>,
+    tag_lists: Option<Arc<rustfilatura::settings::TagLists>>,
+}
+
+/// Last seen state of the tag collections: copies of the Python objects and the parsed result.
+struct TagListsMemo {
+    seen: [Py<PyAny>; 3],
+    lists: Option<Arc<rustfilatura::settings::TagLists>>,
+}
+
+static TAG_LISTS_MEMO: std::sync::Mutex<Option<TagListsMemo>> = std::sync::Mutex::new(None);
+
+/// The tag collections trafilatura reads at call time (htmlprocessing's MANUALLY_CLEANED,
+/// MANUALLY_STRIPPED, CUT_EMPTY_ELEMS), None while they hold the defaults. Unchanged
+/// collections cost one comparison each with the copies made at the last change.
+fn current_tag_lists(py: Python<'_>) -> PyResult<Option<Arc<rustfilatura::settings::TagLists>>> {
+    use rustfilatura::settings::{TagLists, CUT_EMPTY_ELEMS, MANUALLY_CLEANED, MANUALLY_STRIPPED};
+    let m = py.import("rustfilatura.htmlprocessing")?;
+    let cur = [m.getattr("MANUALLY_CLEANED")?, m.getattr("MANUALLY_STRIPPED")?, m.getattr("CUT_EMPTY_ELEMS")?];
+    let mut memo = TAG_LISTS_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(mm) = memo.as_ref() {
+        let mut same = true;
+        for (c, s) in cur.iter().zip(mm.seen.iter()) {
+            if !c.eq(s.bind(py))? {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return Ok(mm.lists.clone());
+        }
+    }
+    let strings = |o: &Bound<'_, PyAny>| -> PyResult<Vec<String>> {
+        let mut v = Vec::new();
+        for item in o.try_iter()? {
+            v.push(item?.extract::<String>()?);
+        }
+        Ok(v)
+    };
+    let cleaned = strings(&cur[0])?;
+    let stripped = strings(&cur[1])?;
+    let cut_empty = strings(&cur[2])?;
+    fn same_set(v: &[String], d: &[&str]) -> bool {
+        let a: std::collections::HashSet<&str> = v.iter().map(|s| s.as_str()).collect();
+        let b: std::collections::HashSet<&str> = d.iter().copied().collect();
+        a == b
+    }
+    let lists = if same_set(&cleaned, MANUALLY_CLEANED)
+        && same_set(&stripped, MANUALLY_STRIPPED)
+        && same_set(&cut_empty, CUT_EMPTY_ELEMS)
+    {
+        None
+    } else {
+        Some(Arc::new(TagLists { cleaned, stripped, cut_empty }))
+    };
+    // copies of the same type, so that later in-place changes are noticed
+    let copy = |o: &Bound<'_, PyAny>| -> PyResult<Py<PyAny>> { Ok(o.get_type().call1((o,))?.unbind()) };
+    *memo = Some(TagListsMemo { seen: [copy(&cur[0])?, copy(&cur[1])?, copy(&cur[2])?], lists: lists.clone() });
+    Ok(lists)
 }
 
 fn get<'py>(d: &Bound<'py, PyDict>, k: &str) -> PyResult<Bound<'py, PyAny>> {
@@ -338,7 +442,19 @@ fn opts_from(d: &Bound<'_, PyDict>) -> PyResult<OptsSpec> {
     let dedup = if let Ok(c) = dedup_obj.extract::<PyLruCache>() {
         Dedup::Cache(c.inner)
     } else if dedup_obj.is_truthy()? {
-        Dedup::Global
+        // trafilatura reads deduplication.LRU_TEST at call time: honor a reassigned module cache
+        let py = d.py();
+        let current = py
+            .import("sys")?
+            .getattr("modules")?
+            .get_item("rustfilatura.deduplication")
+            .ok()
+            .and_then(|m| m.getattr("LRU_TEST").ok())
+            .and_then(|c| c.extract::<PyLruCache>().ok());
+        match current {
+            Some(c) if !Arc::ptr_eq(&c.inner, &rustfilatura::dedup::LRU_TEST) => Dedup::Cache(c.inner),
+            _ => Dedup::Global,
+        }
     } else {
         Dedup::Off
     };
@@ -378,12 +494,14 @@ fn opts_from(d: &Bound<'_, PyDict>) -> PyResult<OptsSpec> {
         date_params: date_params_from(&get(d, "date_params")?)?,
         author_blacklist: strings_of(&get(d, "author_blacklist")?)?,
         url_blacklist: strings_of(&get(d, "url_blacklist")?)?,
+        tag_lists: current_tag_lists(d.py())?,
     })
 }
 
 impl OptsSpec {
     fn build(&self) -> Extractor {
         Extractor {
+            tag_lists: self.tag_lists.clone(),
             config: rustfilatura::settings::DEFAULT_CONFIG.clone(),
             format: self.format.clone(),
             fast: self.fast,

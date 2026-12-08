@@ -115,6 +115,12 @@ trafilatura's own output; rustfilatura's behaviour is fixed to that reference.
 
 Known differences:
 
+- The public API is complete (every name in each module's `__all__`, same signatures), but the internals of the
+  modules that run natively (`core`, `metadata`, `feeds`, `sitemaps`, `spider`, `downloads`, `baseline`) are not
+  exposed as Python objects: their private helpers (e.g. `metadata.extract_title`) and constants (XPath lists,
+  thresholds) are missing, and monkeypatching them has no effect. The settings trafilatura documents as
+  user-modifiable are honored: config files and `Extractor` options, and in-place changes to
+  `settings.MANUALLY_CLEANED`, `MANUALLY_STRIPPED` and `CUT_EMPTY_ELEMS`.
 - Log records of the native network code are not emitted through Python's `logging` (CLI stderr differs; stdout and
   exit codes do not).
 - Optional trafilatura extras are treated as not installed (py3langid, brotli, zstd, pycurl, PySocks):
