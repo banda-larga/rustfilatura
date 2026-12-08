@@ -27,6 +27,10 @@ jobs:
           pip install -v .
       - name: Rust unit tests
         run: cargo test --release -p rustfilatura --lib
+      - name: Fuzz the HTML parser against lxml
+        run: |
+          cargo build --release -p rustfilatura --example parsedump_raw
+          python tools/parse_fuzz.py target/release/examples/parsedump_raw 3000 1
       - name: Compare the Python API with trafilatura on its test pages
         run: |
           git clone --depth 1 --branch v2.4.0 https://github.com/adbar/trafilatura /tmp/trafilatura

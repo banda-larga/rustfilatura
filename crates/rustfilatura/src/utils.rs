@@ -141,13 +141,25 @@ pub fn is_dubious_html(beginning: &str) -> bool {
 }
 
 fn is_invalid_xml_byte(b: u8) -> bool {
-    b <= 8 || b == 0x0b || b == 0x0c || (14..32).contains(&b)
+    // C0 controls except \t \n \r (non-short-circuiting, so that it vectorizes)
+    (b < 32) & (b != b'\t') & (b != b'\n') & (b != b'\r')
 }
 
 /// any byte of INVALID_XML_CHARS: C0 controls other than \t \n \r, or U+FFFE / U+FFFF
 /// (UTF-8 EF BF BE / EF BF BF), in one pass
 fn has_invalid_xml_chars(b: &[u8]) -> bool {
-    if b.iter().any(|&c| is_invalid_xml_byte(c)) {
+    // branch-free over 64-byte blocks (vectorized), early exit between blocks
+    let mut blocks = b.chunks_exact(64);
+    for blk in &mut blocks {
+        let mut hit = false;
+        for &c in blk {
+            hit |= is_invalid_xml_byte(c);
+        }
+        if hit {
+            return true;
+        }
+    }
+    if blocks.remainder().iter().any(|&c| is_invalid_xml_byte(c)) {
         return true;
     }
     memchr::memmem::find_iter(b, b"\xEF\xBF").any(|i| matches!(b.get(i + 2), Some(0xBE) | Some(0xBF)))

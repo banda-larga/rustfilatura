@@ -253,3 +253,32 @@ Test corpora: `ref/trafilatura/tests/cache` (117 html), `ref/trafilatura/tests/e
   frees of blocks of the current chunk are recognized without scanning the chunk list.
 - Eval set (990 pages, 1 thread): fallback 2.70 -> 2.50 s, fast 2.08 -> 1.96 s, extract_many 0.40 -> 0.36 s.
   Corpus matrix (8 configs x both memory modes, region poisoning on), pyapi_test (both modes), cargo tests: identical.
+
+### 2026-12-08 (cont.) low-level round: faster than the 2.3.1 port
+- Element names are interned in the document dictionary: trs_html_start_document gives HTML documents the
+  parser's dictionary at startDocument (libxml2 leaves them without one), Arena::new pre-interns the names the
+  parser implies from C literals (html/head/body), trs_fast_copy re-interns names when copying between
+  dictionaries. Tags::resolve then (a) skips whole-tree scans (iter, strip_tags) when no searched name is in the
+  dictionary and (b) compares names by pointer. RUSTFILATURA_CHECK_SKIP=1 walks every skipped scan, asserts every
+  element name is dictionary-owned and that pointer and string matching agree on every node.
+- libxml2 patches (marked "rustfilatura patch", tree-preserving): SAX2 element/attribute creation reuses the
+  tokenizer's interned name (EatName when xmlDictOwns) instead of a second lookup; htmlTagLookup and
+  htmlCheckAutoClose use hash tables built once in trs_init instead of bsearch with strcasecmp/strcmp
+  (trs_html_lookup_selftest: all names, case variants, all pairs vs bsearch, run as a unit test); htmlParseData
+  skips runs of plain bytes and valid UTF-8 characters in a tight loop (kept >64 bytes from the end unless at EOF
+  so the grow check fires as before), htmlParseCharData's accelerator also passes valid UTF-8 characters
+  (trs_utf8_valid_len = exactly what htmlValidateUtf8 accepts, without error reporting).
+  Verified: lxml parse trees of all 1047 corpus pages identical; tools/parse_fuzz.py (random raw-byte documents with
+  invalid/truncated UTF-8, NUL, CR, entities, NCRs, comments, raw-text elements; in CI) 0 mismatches, and it
+  catches planted bugs (820 / 2599 diffs for two mutants).
+- Vectorized scans: has_invalid_xml_chars (branch-free 64-byte blocks), SplitLen::push_bytes (16-byte blocks
+  classified with a bitmask, popcount for characters and token starts; scalar decoder for blocks with non-ASCII).
+- fastxpath: contains(x, 'literal') compiled to a memchr Finder (no Two-Way searcher setup per call).
+- Node::get reads the attribute list directly (no CString, dictionary lookup or xmlStrdup); falls back to
+  xmlGetNsProp for multi-node values and, on a miss, when the document declares DTD attribute defaults.
+- xmlalloc: the hot state of one thread lives in a global owned by thread pointer (tpidrro_el0 / tpidr_el0 /
+  fs:0), claimed with a CAS at scope entry: no tlv_get_addr call per libxml2 allocation for that thread; other
+  threads and platforms use the thread-local. Verified single- and multi-threaded with region poisoning.
+- Eval set (990 pages, 1 thread): fallback 2.50 -> 2.11 s, fast 1.96 -> 1.61 s (Hexay's 2.3.1 port: 2.48 / 1.89 s);
+  extract_many 0.36 -> 0.32 s. All checks identical (corpus matrix x both modes with every check mode on,
+  pyapi_test both modes, extract_many and Python-threaded extract vs trafilatura, unit tests).

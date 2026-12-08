@@ -13,6 +13,7 @@
 #include <libxml/xmlIO.h>
 #include <libxml/xmlerror.h>
 #include <libxml/dict.h>
+#include <libxml/SAX2.h>
 #include <libxml/xpath.h>
 #include <libxml/xpathInternals.h>
 #include <libxml/valid.h>
@@ -25,8 +26,11 @@ static void trs_generic_silent(void *ctx, const char *msg, ...) {
     (void)ctx; (void)msg;
 }
 
+void trs_html_build_lookup_tables(void);
+
 void trs_init(void) {
     xmlInitParser();
+    trs_html_build_lookup_tables();
     /* lxml routes errors to its own error log; we just silence them */
     xmlSetStructuredErrorFunc(NULL, trs_silent_error);
     xmlSetGenericErrorFunc(NULL, trs_generic_silent);
@@ -44,6 +48,19 @@ void trs_free(void *p) { xmlFree(p); }
  * encoding="utf-8", remove_comments=True, remove_pis=True) and _parseUnicodeDoc/_parseDoc.
  * Returns NULL if libxml2 returned no document.
  */
+/* startDocument for HTML: the document gets the parser's dictionary from the start, so that
+   xmlNewDocNode/xmlNewPropInternal intern element and attribute names (libxml2 leaves HTML
+   documents without one: "It would be useful to allow this feature"). Text handling depends on
+   ctxt->dictNames, which stays 0: only where names are stored changes, not the tree. */
+static void trs_html_start_document(void *ctx) {
+    xmlParserCtxtPtr ctxt = (xmlParserCtxtPtr) ctx;
+    xmlSAX2StartDocument(ctx);
+    if (ctxt->myDoc != NULL && ctxt->myDoc->dict == NULL && ctxt->dict != NULL) {
+        ctxt->myDoc->dict = ctxt->dict;
+        xmlDictReference(ctxt->dict);
+    }
+}
+
 xmlDocPtr trs_parse_html(const char *buf, int len, const char *encoding, int options,
                          xmlDictPtr dict, int remove_comments, int remove_pis) {
     htmlParserCtxtPtr ctxt;
@@ -62,6 +79,8 @@ xmlDocPtr trs_parse_html(const char *buf, int len, const char *encoding, int opt
         ctxt->sax->processingInstruction = NULL;
     /* strip_cdata */
     ctxt->sax->cdataBlock = NULL;
+    if (dict != NULL)
+        ctxt->sax->startDocument = trs_html_start_document;
     orig_options = ctxt->options;
     result = htmlCtxtReadMemory(ctxt, buf, len, NULL, encoding, options);
     ctxt->options = orig_options;
@@ -332,6 +351,17 @@ static xmlNodePtr trs_copy_one(xmlNodePtr node, xmlDocPtr doc, xmlNodePtr parent
     ret->doc = doc;
     ret->parent = parent;
     ret->name = node->name; /* xmlStringText & co. are static, other names are shared */
+    /* names of elements and PIs belong to the target document's dictionary (rustfilatura skips
+       tree scans for names absent from it): re-intern when the dictionaries differ */
+    if ((node->type == XML_ELEMENT_NODE || node->type == XML_PI_NODE) && node->name != NULL &&
+        doc != NULL && doc->dict != NULL &&
+        (node->doc == NULL || node->doc->dict != doc->dict)) {
+        ret->name = xmlDictLookup(doc->dict, node->name, -1);
+        if (ret->name == NULL) {
+            xmlFree(ret);
+            return NULL;
+        }
+    }
     if (node->type != XML_ELEMENT_NODE) {
         if (node->content != NULL) {
             /* region text is never freed nor written in place (appends realloc into a new
@@ -450,4 +480,12 @@ xmlNodePtr trs_fast_copy(xmlNodePtr node, xmlDocPtr doc) {
         }
     }
     return ret;
+}
+
+/* does the document declare attributes in a DTD (xmlGetNsProp then also returns defaults)? */
+int trs_doc_has_attr_decls(xmlDocPtr doc) {
+    if (doc == NULL)
+        return 0;
+    return (doc->intSubset != NULL && doc->intSubset->attributes != NULL) ||
+           (doc->extSubset != NULL && doc->extSubset->attributes != NULL);
 }

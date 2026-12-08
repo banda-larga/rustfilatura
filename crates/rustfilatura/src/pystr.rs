@@ -378,52 +378,84 @@ impl SplitLen {
             self.chars += 1;
         }
     }
-    /// Feed UTF-8 bytes (one pass, no allocation).
-    #[inline]
+    /// Feed UTF-8 bytes (one pass, no allocation). Blocks of 16 ASCII bytes are classified
+    /// branch-free (vectorized); blocks with non-ASCII bytes go through the scalar decoder.
     pub fn push_bytes(&mut self, b: &[u8]) {
-        // lookahead past the end reads 0, which matches no continuation byte
-        self.feed(|i| if i < b.len() { b[i] } else { 0 }, b.len());
+        #[inline(always)]
+        fn ascii_ws(c: u8) -> bool {
+            // Python whitespace in ASCII: \t \n \x0b \x0c \r (9-13), \x1c-\x1f, space
+            (c == b' ') | (c.wrapping_sub(9) < 5) | (c.wrapping_sub(0x1c) < 4)
+        }
+        let n = b.len();
+        let mut st = Scan { prev_ws: (!self.in_token) as u32, chars: 0, tokens: 0, fed: false };
+        let mut i = 0;
+        while i + 16 <= n {
+            let c: &[u8; 16] = b[i..i + 16].try_into().unwrap();
+            let mut hi = 0u8;
+            let mut ws = 0u32;
+            for (k, &ch) in c.iter().enumerate() {
+                hi |= ch;
+                ws |= (ascii_ws(ch) as u32) << k;
+            }
+            if hi & 0x80 != 0 {
+                st.scalar(b, i, i + 16);
+            } else {
+                let word = !ws & 0xFFFF;
+                st.chars += word.count_ones() as usize;
+                // a token starts at a non-space whose predecessor is a space (or the start)
+                st.tokens += (word & ((ws << 1) | st.prev_ws)).count_ones() as usize;
+                st.prev_ws = (ws >> 15) & 1;
+                st.fed = true;
+            }
+            i += 16;
+        }
+        st.scalar(b, i, n);
+        self.chars += st.chars;
+        self.tokens += st.tokens;
+        if st.fed {
+            self.in_token = st.prev_ws == 0;
+        }
     }
 
-    /// Feed a NUL-terminated UTF-8 buffer (libxml2 text) in one pass, without strlen.
+    /// Feed a NUL-terminated UTF-8 buffer (libxml2 text).
     ///
     /// # Safety
     /// `p` points to a NUL-terminated buffer.
     #[inline]
     pub unsafe fn push_cstr(&mut self, p: *const u8) {
-        // bytes are read in order and never past the terminator: a multi-byte lookahead stops
-        // at the first non-continuation byte, and the terminator is not one
-        self.feed(|i| *p.add(i), usize::MAX);
+        let len = libc::strlen(p as *const libc::c_char);
+        self.push_bytes(std::slice::from_raw_parts(p, len));
     }
 
-    /// Core loop: `at(i)` yields byte i (0 = end for NUL-terminated input), `len` bounds slices.
-    #[inline(always)]
-    fn feed(&mut self, at: impl Fn(usize) -> u8, len: usize) {
-        // Python whitespace in ASCII: \t \n \x0b \x0c \r \x1c-\x1f and space
-        const WS: [u8; 128] = {
-            let mut t = [0u8; 128];
-            let mut i = 0;
-            while i < 128 {
-                t[i] = matches!(i as u8, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | 0x1c..=0x1f) as u8;
-                i += 1;
-            }
-            t
-        };
-        let mut prev_ws = (!self.in_token) as usize;
-        let (mut chars, mut tokens) = (0usize, 0usize);
-        let mut fed = false;
-        let mut i = 0usize;
-        while i < len {
-            let c = at(i);
-            if c == 0 && len == usize::MAX {
-                break;
-            }
+    pub fn push_str(&mut self, s: &str) {
+        self.push_bytes(s.as_bytes());
+    }
+    pub fn len(&self) -> usize {
+        self.chars + self.tokens.saturating_sub(1)
+    }
+}
+
+/// State of SplitLen::push_bytes
+struct Scan {
+    /// 1 when the previous character was whitespace (or nothing came before)
+    prev_ws: u32,
+    chars: usize,
+    tokens: usize,
+    fed: bool,
+}
+
+impl Scan {
+    /// Characters starting in b[from..to] (a multi-byte character may extend past `to`;
+    /// its continuation bytes are skipped wherever they are scanned).
+    #[inline]
+    fn scalar(&mut self, b: &[u8], from: usize, to: usize) {
+        let at = |i: usize| if i < b.len() { b[i] } else { 0 };
+        for i in from..to {
+            let c = b[i];
             let ws = if c < 0x80 {
-                WS[c as usize] as usize
+                ((c == b' ') | (c.wrapping_sub(9) < 5) | (c.wrapping_sub(0x1c) < 4)) as u32
             } else if c < 0xC0 {
-                // continuation byte: part of the current character
-                i += 1;
-                continue;
+                continue; // continuation byte
             } else {
                 // Python's non-ASCII whitespace: U+0085 U+00A0 U+1680 U+2000-U+200A U+2028 U+2029
                 // U+202F U+205F U+3000
@@ -437,26 +469,13 @@ impl SplitLen {
                     },
                     0xE3 => at(i + 1) == 0x80 && at(i + 2) == 0x80,
                     _ => false,
-                }) as usize
+                }) as u32
             };
-            chars += 1 - ws;
-            tokens += prev_ws & (1 - ws);
-            prev_ws = ws;
-            fed = true;
-            i += 1;
+            self.chars += (1 - ws) as usize;
+            self.tokens += (self.prev_ws & (1 - ws)) as usize;
+            self.prev_ws = ws;
+            self.fed = true;
         }
-        self.chars += chars;
-        self.tokens += tokens;
-        if fed {
-            self.in_token = prev_ws == 0;
-        }
-    }
-
-    pub fn push_str(&mut self, s: &str) {
-        self.push_bytes(s.as_bytes());
-    }
-    pub fn len(&self) -> usize {
-        self.chars + self.tokens.saturating_sub(1)
     }
 }
 
@@ -844,6 +863,8 @@ mod splitlen_tests {
             seed ^= seed << 17;
             let n = (seed % 12) as usize;
             let mut parts = Vec::new();
+            // long ASCII runs exercise the 16-byte blocks
+            let pad = "word and  more\twords ".repeat(((seed >> 40) % 4) as usize);
             let mut st = SplitLen::default();
             let mut whole = String::new();
             for k in 0..n {
@@ -852,6 +873,9 @@ mod splitlen_tests {
                 piece.push(c);
                 if k % 3 == 0 {
                     piece.push('y');
+                }
+                if k % 4 == 1 {
+                    piece.push_str(&pad);
                 }
                 whole.push_str(&piece);
                 parts.push(piece);

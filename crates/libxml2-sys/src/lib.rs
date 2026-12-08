@@ -165,6 +165,8 @@ extern "C" {
     // shim
     pub fn trs_init();
     pub fn trs_fast_copy(node: *mut xmlNode, doc: *mut xmlDoc) -> *mut xmlNode;
+    pub fn trs_html_lookup_selftest() -> c_int;
+    pub fn trs_doc_has_attr_decls(doc: *mut xmlDoc) -> c_int;
     pub fn trs_set_region_check(f: Option<unsafe extern "C" fn(*const c_void) -> c_int>);
     pub fn trs_thread_init();
     pub fn trs_free(p: *mut c_void);
@@ -191,6 +193,7 @@ extern "C" {
     pub fn xmlDictFree(dict: *mut xmlDict);
     pub fn xmlDictLookup(dict: *mut xmlDict, name: *const xmlChar, len: c_int) -> *const xmlChar;
     pub fn xmlDictOwns(dict: *mut xmlDict, s: *const xmlChar) -> c_int;
+    pub fn xmlDictExists(dict: *mut xmlDict, name: *const xmlChar, len: c_int) -> *const xmlChar;
     pub fn xmlDictSize(dict: *mut xmlDict) -> size_t;
 
     // tree

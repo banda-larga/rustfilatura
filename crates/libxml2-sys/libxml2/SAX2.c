@@ -1586,7 +1586,13 @@ xmlSAX2HtmlAttribute(xmlParserCtxtPtr ctxt, const xmlChar *fullname,
     xmlAttrPtr ret;
     xmlChar *nval = NULL;
 
-    ret = xmlNewNsProp(ctxt->node, NULL, fullname, NULL);
+    /* rustfilatura patch: a name the tokenizer interned in the document's dictionary is used
+       as is (xmlNewNsProp would look it up again and get the same pointer) */
+    if ((ctxt->myDoc != NULL) && (ctxt->myDoc->dict != NULL) &&
+        (xmlDictOwns(ctxt->myDoc->dict, fullname) == 1))
+        ret = xmlNewNsPropEatName(ctxt->node, NULL, (xmlChar *) fullname, NULL);
+    else
+        ret = xmlNewNsProp(ctxt->node, NULL, fullname, NULL);
     if (ret == NULL) {
         xmlSAX2ErrMemory(ctxt);
         return;
@@ -1648,7 +1654,12 @@ xmlSAX2StartHtmlElement(xmlParserCtxtPtr ctxt, const xmlChar *fullname,
     const xmlChar *value;
     int i;
 
-    ret = xmlNewDocNode(ctxt->myDoc, NULL, fullname, NULL);
+    /* rustfilatura patch: see xmlSAX2HtmlAttribute */
+    if ((ctxt->myDoc != NULL) && (ctxt->myDoc->dict != NULL) &&
+        (xmlDictOwns(ctxt->myDoc->dict, fullname) == 1))
+        ret = xmlNewDocNodeEatName(ctxt->myDoc, NULL, (xmlChar *) fullname, NULL);
+    else
+        ret = xmlNewDocNode(ctxt->myDoc, NULL, fullname, NULL);
     if (ret == NULL) {
 	xmlSAX2ErrMemory(ctxt);
         return;

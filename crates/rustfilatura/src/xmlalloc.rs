@@ -19,7 +19,7 @@
 use std::cell::{Cell, UnsafeCell};
 use std::os::raw::{c_char, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const HDR: usize = 16;
 const ALIGN: usize = 16;
@@ -64,11 +64,13 @@ struct Region {
     bump: bool,
     /// `outside_arena` nesting: allocations go to the general allocator meanwhile.
     paused: usize,
+    /// This thread owns GLOBAL_HOT (see `with_hot`).
+    owns_global: bool,
 }
 
 impl Region {
     fn update_bounds(&mut self) {
-        HOT.with(|h| {
+        with_hot(|h| {
             h.lo.set(self.chunks.iter().map(|&(c, _)| c as usize).min().unwrap_or(usize::MAX));
             h.hi.set(self.chunks.iter().map(|&(c, cap)| c as usize + cap).max().unwrap_or(0));
         });
@@ -82,7 +84,7 @@ impl Region {
     /// recompute the hot-path flag
     fn sync_active(&self) {
         let active = self.depth > 0 && self.bump && self.paused == 0;
-        HOT.with(|h| h.active.set(active));
+        with_hot(|h| h.active.set(active));
     }
 }
 
@@ -100,8 +102,8 @@ struct Hot {
     hi: Cell<usize>,
 }
 
-thread_local! {
-    static HOT: Hot = const {
+impl Hot {
+    const fn new() -> Hot {
         Hot {
             active: Cell::new(false),
             cur: Cell::new(ptr::null_mut()),
@@ -110,7 +112,94 @@ thread_local! {
             lo: Cell::new(usize::MAX),
             hi: Cell::new(0),
         }
-    };
+    }
+
+    fn copy_from(&self, o: &Hot) {
+        self.active.set(o.active.get());
+        self.cur.set(o.cur.get());
+        self.end.set(o.end.get());
+        self.chunk.set(o.chunk.get());
+        self.lo.set(o.lo.get());
+        self.hi.set(o.hi.get());
+    }
+}
+
+thread_local! {
+    static HOT: Hot = const { Hot::new() };
+}
+
+/// The hot state of one thread kept outside thread-local storage. A thread-local access from
+/// a shared library is a call (`tlv_get_addr` on macOS, `__tls_get_addr` on Linux); reading the
+/// thread pointer register is one instruction. The first thread to enter a bump scope while no
+/// other thread owns this copy claims it (OWNER = its thread pointer) and uses it until its
+/// outermost scope ends; other threads use their thread-local copy. Only the owner touches it.
+struct GlobalHot(Hot);
+// SAFETY: accessed only by the thread whose thread pointer is in OWNER (claimed with an
+// acquiring compare-exchange, released with a releasing store after the last access).
+unsafe impl Sync for GlobalHot {}
+static GLOBAL_HOT: GlobalHot = GlobalHot(Hot::new());
+static OWNER: AtomicUsize = AtomicUsize::new(0);
+
+/// Thread pointer: unique among live threads; 0 where not available (no global fast path).
+#[inline(always)]
+fn thread_ptr() -> usize {
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+    unsafe {
+        let x: usize;
+        // TSD base (the low 3 bits held a CPU number on older systems)
+        std::arch::asm!("mrs {}, tpidrro_el0", out(reg) x, options(nomem, nostack, preserves_flags, pure));
+        x & !7
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    unsafe {
+        let x: usize;
+        std::arch::asm!("mrs {}, tpidr_el0", out(reg) x, options(nomem, nostack, preserves_flags, pure));
+        x
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    unsafe {
+        let x: usize;
+        // the TCB's self pointer (glibc and musl)
+        std::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) x, options(readonly, nostack, preserves_flags, pure));
+        x
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_vendor = "apple"),
+        all(target_arch = "aarch64", target_os = "linux"),
+        all(target_arch = "x86_64", target_os = "linux")
+    )))]
+    {
+        0
+    }
+}
+
+/// Run `f` on this thread's hot state (the global copy when this thread owns it).
+#[inline(always)]
+fn with_hot<R>(f: impl FnOnce(&Hot) -> R) -> R {
+    let tp = thread_ptr();
+    if tp != 0 && OWNER.load(Ordering::Relaxed) == tp {
+        f(&GLOBAL_HOT.0)
+    } else {
+        HOT.with(f)
+    }
+}
+
+/// Claim the global hot state for this thread if nobody owns it.
+fn claim_global(r: &mut Region) {
+    let tp = thread_ptr();
+    if tp != 0 && OWNER.compare_exchange(0, tp, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+        HOT.with(|h| GLOBAL_HOT.0.copy_from(h));
+        r.owns_global = true;
+    }
+}
+
+/// Give the global hot state back (its values return to the thread-local copy).
+fn release_global(r: &mut Region) {
+    if r.owns_global {
+        HOT.with(|h| h.copy_from(&GLOBAL_HOT.0));
+        r.owns_global = false;
+        OWNER.store(0, Ordering::Release);
+    }
 }
 
 impl Drop for Region {
@@ -124,7 +213,7 @@ impl Drop for Region {
 
 thread_local! {
     static REGION: UnsafeCell<Region> = const {
-        UnsafeCell::new(Region { chunks: Vec::new(), idx: 0, depth: 0, bump: false, paused: 0 })
+        UnsafeCell::new(Region { chunks: Vec::new(), idx: 0, depth: 0, bump: false, paused: 0, owns_global: false })
     };
 }
 
@@ -145,6 +234,7 @@ pub(crate) fn enter_scope() -> bool {
             r.bump = !low_memory();
             if r.bump {
                 BUMP_SCOPES.fetch_add(1, Ordering::Relaxed);
+                claim_global(r);
             }
         }
         r.depth += 1;
@@ -160,7 +250,7 @@ pub(crate) fn leave_scope() {
         r.depth -= 1;
         if r.depth == 0 {
             // stop bump-allocating before resetting (xmlResetLastError frees into the region)
-            HOT.with(|h| h.active.set(false));
+            with_hot(|h| h.active.set(false));
         }
         r.depth == 0 && r.bump
     })
@@ -187,7 +277,7 @@ pub(crate) fn leave_scope() {
                 }
             });
             r.idx = 0;
-            HOT.with(|h| {
+            with_hot(|h| {
                 h.cur.set(ptr::null_mut());
                 h.end.set(ptr::null_mut());
                 h.chunk.set(0);
@@ -195,6 +285,7 @@ pub(crate) fn leave_scope() {
             r.bump = false;
             r.update_bounds();
             r.sync_active();
+            release_global(r);
         });
     }
 }
@@ -240,7 +331,7 @@ unsafe fn header(p: *mut c_void) -> (*mut u8, usize, usize) {
 #[inline]
 unsafe fn bump_alloc(size: usize) -> Option<*mut c_void> {
     let need = (size + HDR + ALIGN - 1) & !(ALIGN - 1);
-    let fast = HOT.with(|h| {
+    let fast = with_hot(|h| {
         if !h.active.get() {
             return Some(None);
         }
@@ -259,7 +350,7 @@ unsafe fn bump_alloc(size: usize) -> Option<*mut c_void> {
 
 /// Switch to the next retained chunk that fits `need` bytes, or a new one; returns the block.
 unsafe fn next_chunk(r: &mut Region, need: usize) -> Option<*mut u8> {
-    let started = HOT.with(|h| !h.cur.get().is_null());
+    let started = with_hot(|h| !h.cur.get().is_null());
     let start = if started { r.idx + 1 } else { 0 };
     let found = (start..r.chunks.len()).find(|&i| r.chunks[i].1 >= need);
     let i = match found {
@@ -283,7 +374,7 @@ unsafe fn next_chunk(r: &mut Region, need: usize) -> Option<*mut u8> {
     };
     r.idx = i;
     let (c, cap) = r.chunks[i];
-    HOT.with(|h| {
+    with_hot(|h| {
         h.cur.set(c.add(need));
         h.end.set(c.add(cap));
         h.chunk.set(c as usize);
@@ -322,7 +413,7 @@ fn in_region(p: *mut c_void) -> bool {
         return false;
     }
     let p = p as usize;
-    let quick = HOT.with(|h| {
+    let quick = with_hot(|h| {
         if p < h.lo.get() || p >= h.hi.get() {
             Some(false)
         } else if h.chunk.get() != 0 && p >= h.chunk.get() && p < h.end.get() as usize {

@@ -19,6 +19,7 @@ static INIT: Once = Once::new();
 pub fn init() {
     INIT.call_once(|| unsafe {
         crate::xmlalloc::init_mode_from_env();
+        CHECK_SKIP_ON.store(std::env::var_os("RUSTFILATURA_CHECK_SKIP").is_some(), std::sync::atomic::Ordering::Relaxed);
         // libxml2 allocations through xmlalloc (installed before any libxml2 allocation)
         x::xmlMemSetup(
             Some(crate::xmlalloc::x_free),
@@ -55,6 +56,14 @@ impl Arena {
         init();
         let bump = crate::xmlalloc::enter_scope();
         let dict = unsafe { x::xmlDictCreate() };
+        // Tags::may_match_in relies on every element name being present in the document's
+        // dictionary. The HTML parser looks up every tag it reads in it, but creates the
+        // elements it implies (htmlCheckImplied) from C literals: intern those names too.
+        unsafe {
+            for name in [&b"html"[..], b"head", b"body"] {
+                x::xmlDictLookup(dict, name.as_ptr(), name.len() as c_int);
+            }
+        }
         Arena { bump, dict, docs: RefCell::new(Vec::new()), orphans: RefCell::new(Vec::new()) }
     }
 
@@ -485,10 +494,84 @@ pub enum Tags<'a> {
     Names(&'a [&'a str]),
     /// comments and processing instructions (`Comment, ProcessingInstruction`)
     CommentsPis,
+    /// element names resolved to the document dictionary's interned pointers (see
+    /// `Tags::resolve`); the original names are kept for the check mode
+    #[doc(hidden)]
+    Interned(InternedNames, &'a [&'a str]),
+}
+
+/// Up to 8 interned name pointers.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub struct InternedNames {
+    ptrs: [*const u8; 8],
+    n: usize,
+}
+
+/// RUSTFILATURA_CHECK_SKIP (read once): verify every skipped scan and every pointer comparison
+static CHECK_SKIP_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+fn check_skip() -> bool {
+    CHECK_SKIP_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn check_interned_match(name: *const u8, hit: bool, names: &[&str]) {
+    if hit != names.iter().any(|s| cstr_eq(name, s)) {
+        panic!("CHECK_SKIP: pointer match {} differs for <{}>", hit, CStr::from_ptr(name as *const c_char).to_string_lossy());
+    }
+}
+
+/// check mode: every element name of the tree is owned by the document's dictionary
+unsafe fn assert_names_interned(root: *mut x::xmlNode) {
+    let doc = (*root).doc;
+    let dict = (*doc).dict;
+    let mut c = root;
+    while !c.is_null() {
+        if (*c).type_ == x::XML_ELEMENT_NODE && x::xmlDictOwns(dict, (*c).name) != 1 {
+            panic!("CHECK_SKIP: element name not interned: <{}>", CStr::from_ptr((*c).name as *const c_char).to_string_lossy());
+        }
+        c = traverse_to_next(root, c);
+    }
 }
 
 impl<'a> Tags<'a> {
-    #[inline]
+    /// Selector for a scan of the tree containing `n`; None when nothing can match.
+    ///
+    /// Every element name is interned in its document's dictionary (HTML parser via
+    /// trs_html_start_document plus the implied names pre-interned by Arena::new, XML parser,
+    /// xmlNewDocNode, xmlNodeSetName, xmlSetTreeDoc, xmlStaticCopyNode, trs_fast_copy), so:
+    /// a name absent from the dictionary matches no element, and the others compare by pointer.
+    /// Present names are interned with xmlDictLookup (canonical pointers), so elements renamed
+    /// during the scan compare correctly too.
+    unsafe fn resolve(self, n: *mut x::xmlNode) -> Option<Tags<'a>> {
+        let Tags::Names(names) = self else { return Some(self) };
+        let doc = (*n).doc;
+        if names.len() > 8 || doc.is_null() || (*doc).dict.is_null() {
+            return Some(self);
+        }
+        let dict = (*doc).dict;
+        if !names.iter().any(|s| !x::xmlDictExists(dict, s.as_ptr(), s.len() as c_int).is_null()) {
+            return None;
+        }
+        if check_skip() {
+            assert_names_interned(n);
+        }
+        let mut set = InternedNames { ptrs: [ptr::null(); 8], n: 0 };
+        for s in names {
+            let p = x::xmlDictLookup(dict, s.as_ptr(), s.len() as c_int);
+            if p.is_null() {
+                return Some(self);
+            }
+            set.ptrs[set.n] = p;
+            set.n += 1;
+        }
+        Some(Tags::Interned(set, names))
+    }
+
+    #[inline(always)]
     unsafe fn matches(&self, n: *mut x::xmlNode) -> bool {
         let t = (*n).type_;
         match self {
@@ -504,6 +587,21 @@ impl<'a> Tags<'a> {
                 }
                 let name = (*n).name as *const u8;
                 names.iter().any(|s| cstr_eq(name, s))
+            }
+            Tags::Interned(set, names) => {
+                if t != x::XML_ELEMENT_NODE {
+                    return false;
+                }
+                let ns = (*n).ns;
+                if !ns.is_null() && !(*ns).href.is_null() && *(*ns).href != 0 {
+                    return false;
+                }
+                let name = (*n).name as *const u8;
+                let hit = set.ptrs[..set.n].contains(&name);
+                if check_skip() {
+                    check_interned_match(name, hit, names);
+                }
+                hit
             }
             Tags::CommentsPis => t == x::XML_COMMENT_NODE || t == x::XML_PI_NODE,
         }
@@ -813,8 +911,33 @@ impl Node {
         if self.node_type() != x::XML_ELEMENT_NODE {
             return None;
         }
-        let c = CString::new(key).ok()?;
-        unsafe { take_xml_string(x::xmlGetNsProp(self.0, c.as_ptr() as *const u8, ptr::null())) }
+        if key.as_bytes().contains(&0) {
+            return None;
+        }
+        unsafe {
+            // xmlGetNsProp(node, key, NULL) without its allocations: the first attribute without
+            // namespace named `key`; its value is the text of its children
+            let mut a = (*self.0).properties;
+            while !a.is_null() {
+                if (*a).ns.is_null() && cstr_eq((*a).name as *const u8, key) {
+                    let c = (*a).children;
+                    if c.is_null() {
+                        return Some(String::new());
+                    }
+                    if (*c).next.is_null() && (*c).type_ == x::XML_TEXT_NODE && !(*c).content.is_null() {
+                        return Some(cstr_to_string((*c).content));
+                    }
+                    break;
+                }
+                a = (*a).next;
+            }
+            // not found: the DTD may supply a default; other value shapes: libxml2
+            if a.is_null() && x::trs_doc_has_attr_decls((*self.0).doc) == 0 {
+                return None;
+            }
+            let c = CString::new(key).ok()?;
+            take_xml_string(x::xmlGetNsProp(self.0, c.as_ptr() as *const u8, ptr::null()))
+        }
     }
 
     /// `elem.get(key, "")`
@@ -1611,6 +1734,21 @@ pub struct DepthFirstIter<'a> {
 
 impl<'a> DepthFirstIter<'a> {
     fn new(node: Node, tags: Tags<'a>, inclusive: bool) -> Self {
+        match unsafe { tags.clone().resolve(node.0) } {
+            Some(resolved) => Self::new_walk(node, resolved, inclusive),
+            None => {
+                if check_skip() {
+                    let mut full = Self::new_walk(node, tags.clone(), inclusive);
+                    if let Some(n) = full.next() {
+                        panic!("CHECK_SKIP: skipped scan would match <{}>", n.tag());
+                    }
+                }
+                DepthFirstIter { top: node.0, next: ptr::null_mut(), tags }
+            }
+        }
+    }
+
+    fn new_walk(node: Node, tags: Tags<'a>, inclusive: bool) -> Self {
         let mut it = DepthFirstIter { top: node.0, next: node.0, tags };
         unsafe {
             if !inclusive || !it.tags.matches(node.0) {
@@ -2007,6 +2145,12 @@ pub fn strip_tags(root: Node, tags: Tags) {
             return;
         }
     }
+    // nothing to strip when none of the names occurs in the document (see Tags::resolve)
+    let tags = match unsafe { tags.clone().resolve(root.0) } {
+        Some(t) => t,
+        None if check_skip() => tags,
+        None => return,
+    };
     unsafe {
         let top = root.0;
         let mut c_node = top;
@@ -2206,4 +2350,13 @@ pub fn parse_xml_recover(data: &[u8]) -> Option<Node> {
 pub fn validate_dtd(root: Node, dtd_path: &str) -> bool {
     let p = CString::new(dtd_path).unwrap();
     unsafe { x::trs_validate_dtd_file(root.doc_ptr(), p.as_ptr()) == 1 }
+}
+
+#[cfg(test)]
+mod libxml2_patch_tests {
+    #[test]
+    fn html_lookup_tables_match_bsearch() {
+        super::init();
+        assert_eq!(unsafe { libxml2_sys::trs_html_lookup_selftest() }, 0);
+    }
 }

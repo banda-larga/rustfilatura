@@ -13,7 +13,8 @@ or files copied from the following projects, under their licenses:
 - jusText (justext_lite) — Copyright (c) 2011 Jan Pomikalek — BSD 2-Clause.
 - readability-lxml (readability_lxml) — Copyright (c) 2010 Arc90 Inc / Yuri Baburov — Apache-2.0.
 - libxml2 2.14 (vendored in crates/libxml2-sys/libxml2) — Copyright (C) 1998-2012 Daniel Veillard
-  and contributors — MIT (see crates/libxml2-sys/libxml2/Copyright).
+  and contributors — MIT (see crates/libxml2-sys/libxml2/Copyright). Modified: performance patches in
+  HTMLparser.c and SAX2.c, marked "rustfilatura patch".
 - lxml (tree and serialization semantics ported in dom.rs and trs_shim.c) — BSD 3-Clause.
 - dateparser (locale data in crates/rustfilatura/src/data/dateparser.json and parsing logic)
   — Copyright Scrapinghub — BSD 3-Clause.

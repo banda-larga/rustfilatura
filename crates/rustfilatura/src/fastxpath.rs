@@ -75,7 +75,7 @@ fn mentions_position(e: &Expr) -> bool {
         Expr::Filter(p, preds, steps) => {
             mentions_position(p) || preds.iter().any(mentions_position) || steps.iter().any(|st| st.preds.iter().any(mentions_position))
         }
-        Expr::ReTest(a, _) => mentions_position(a),
+        Expr::ReTest(a, _) | Expr::Contains(a, _) => mentions_position(a),
         Expr::Literal(_) | Expr::Number(_) | Expr::Attr(_) | Expr::AttrUnion(_) | Expr::SelfName(_) => false,
     }
 }
@@ -118,6 +118,8 @@ enum Expr {
     SelfName(Vec<u8>),
     /// re:test(arg, 'literal' [, 'literal']) with a precompiled regex
     ReTest(Box<Expr>, std::sync::Arc<crate::pyre::Regex>),
+    /// contains(arg, 'literal') with a prebuilt substring searcher
+    Contains(Box<Expr>, std::sync::Arc<memchr::memmem::Finder<'static>>),
 }
 
 #[derive(Clone, Debug)]
@@ -704,7 +706,7 @@ fn validate(e: &Expr) -> bool {
         }
         Expr::Literal(_) | Expr::Number(_) => true,
         Expr::Attr(_) | Expr::AttrUnion(_) | Expr::SelfName(_) => true,
-        Expr::ReTest(a, _) => validate(a),
+        Expr::ReTest(a, _) | Expr::Contains(a, _) => validate(a),
         Expr::Func(name, args) => {
             match SUPPORTED_FUNCS.iter().find(|(n, _, _)| n == name) {
                 None => false,
@@ -792,6 +794,11 @@ fn specialize(e: Expr) -> Expr {
         }
         Expr::Union(ref v) if v.iter().all(|x| simple_attr(x).is_some()) => {
             Expr::AttrUnion(v.iter().map(|x| simple_attr(x).unwrap()).collect())
+        }
+        Expr::Func(ref name, ref args) if name == "contains" && args.len() == 2 && matches!(args[1], Expr::Literal(_)) => {
+            let Expr::Literal(lit) = &args[1] else { unreachable!() };
+            let finder = memchr::memmem::Finder::new(lit.as_bytes()).into_owned();
+            Expr::Contains(Box::new(args[0].clone()), std::sync::Arc::new(finder))
         }
         Expr::Func(ref name, ref args) if name == "re:test" => {
             let pat = match args.get(1) {
@@ -1421,6 +1428,7 @@ impl Eval {
                 let s = self.re_arg(arg, c);
                 Val::Bool(re.is_match(&s))
             }
+            Expr::Contains(..) => Val::Bool(self.eval_bool(e, c)),
             Expr::Union(v) => {
                 let mut nodes = Vec::new();
                 for e in v {
@@ -1466,6 +1474,10 @@ impl Eval {
             Expr::SelfName(name) => {
                 let n = c.node;
                 ntype(n) == x::XML_ELEMENT_NODE && (*n).ns.is_null() && name_eq((*n).name, name)
+            }
+            Expr::Contains(arg, finder) => {
+                let a = self.arg_str(std::slice::from_ref(&**arg), 0, c);
+                finder.find(a.as_bytes()).is_some()
             }
             Expr::Bin(BinOp::Or, a, b) => self.eval_bool(a, c) || self.eval_bool(b, c),
             Expr::Bin(BinOp::And, a, b) => self.eval_bool(a, c) && self.eval_bool(b, c),
@@ -1781,7 +1793,7 @@ impl Eval {
 /// predicates whose value can be a number (position semantics) after compilation
 fn is_positional_compiled(e: &Expr) -> bool {
     match e {
-        Expr::Attr(_) | Expr::AttrUnion(_) | Expr::SelfName(_) | Expr::ReTest(_, _) | Expr::Literal(_) => false,
+        Expr::Attr(_) | Expr::AttrUnion(_) | Expr::SelfName(_) | Expr::ReTest(_, _) | Expr::Contains(_, _) | Expr::Literal(_) => false,
         Expr::Path(_, _) | Expr::Union(_) => false,
         Expr::Bin(op, _, _) => matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod),
         Expr::Neg(_) | Expr::Number(_) => true,

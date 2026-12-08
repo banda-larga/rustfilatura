@@ -445,6 +445,45 @@ invalid:
     return(-1);
 }
 
+/*
+ * rustfilatura patch: length of the valid UTF-8 character at str (exactly the sequences
+ * htmlValidateUtf8 accepts), 0 if invalid or incomplete; no error reporting.
+ */
+static int
+trs_utf8_valid_len(const xmlChar *str, size_t len) {
+    unsigned c = str[0];
+
+    if (c < 0xC2) {
+        return(0);
+    } else if (c < 0xE0) {
+        if ((len < 2) || ((str[1] & 0xC0) != 0x80))
+            return(0);
+        return(2);
+    } else if (c < 0xF0) {
+        unsigned v;
+
+        if (len < 3)
+            return(0);
+        v = str[1] << 8 | str[2];
+        v |= c << 16;
+        if (((v & 0x00C0C0) != 0x008080) ||
+            ((v & 0x0F2000) == 0x000000) ||
+            ((v & 0x0F2000) == 0x0D2000))
+            return(0);
+        return(3);
+    } else {
+        unsigned v;
+
+        if (len < 4)
+            return(0);
+        v = c << 24 | str[1] << 16 | str[2] << 8 | str[3];
+        if (((v & 0x00C0C0C0) != 0x00808080) ||
+            (v < 0xF0900000) || (v >= 0xF4900000))
+            return(0);
+        return(4);
+    }
+}
+
 /**
  * htmlSkipBlankChars:
  * @ctxt:  the HTML parser context
@@ -1270,10 +1309,67 @@ htmlCompareTags(const void *key, const void *member) {
  *
  * Returns the related htmlElemDescPtr or NULL if not found.
  */
+/*
+ * rustfilatura patch: hash tables for htmlTagLookup and htmlCheckAutoClose, built once by
+ * trs_html_build_lookup_tables() (called from trs_init, before any parsing). Both tables are
+ * sorted with unique keys, so a hash lookup returns exactly what bsearch returns; until the
+ * tables are built, bsearch is used.
+ */
+#define TRS_TAG_SLOTS 256
+#define TRS_CLOSE_SLOTS 1024
+static const htmlElemDesc *trs_tag_table[TRS_TAG_SLOTS];
+static const htmlStartCloseEntry *trs_close_table[TRS_CLOSE_SLOTS];
+static int trs_tables_ready = 0;
+
+static unsigned int
+trs_hash_lower(const xmlChar *s, unsigned int h) {
+    /* FNV-1a over ASCII-lowercased bytes (xmlStrcasecmp folds ASCII only) */
+    for (; *s; s++) {
+        xmlChar c = *s;
+        if (c >= 'A' && c <= 'Z')
+            c += 'a' - 'A';
+        h = (h ^ c) * 16777619u;
+    }
+    return h;
+}
+
+void
+trs_html_build_lookup_tables(void) {
+    size_t i, n;
+    if (trs_tables_ready)
+        return;
+    n = sizeof(html40ElementTable) / sizeof(htmlElemDesc);
+    for (i = 0; i < n; i++) {
+        unsigned int k = trs_hash_lower(BAD_CAST html40ElementTable[i].name, 2166136261u) % TRS_TAG_SLOTS;
+        while (trs_tag_table[k] != NULL)
+            k = (k + 1) % TRS_TAG_SLOTS;
+        trs_tag_table[k] = &html40ElementTable[i];
+    }
+    n = sizeof(htmlStartClose) / sizeof(htmlStartCloseEntry);
+    for (i = 0; i < n; i++) {
+        unsigned int h = trs_hash_lower(BAD_CAST htmlStartClose[i].oldTag, 2166136261u);
+        unsigned int k = trs_hash_lower(BAD_CAST htmlStartClose[i].newTag, (h ^ 0xff) * 16777619u) % TRS_CLOSE_SLOTS;
+        while (trs_close_table[k] != NULL)
+            k = (k + 1) % TRS_CLOSE_SLOTS;
+        trs_close_table[k] = &htmlStartClose[i];
+    }
+    trs_tables_ready = 1;
+}
+
 const htmlElemDesc *
 htmlTagLookup(const xmlChar *tag) {
     if (tag == NULL)
         return(NULL);
+
+    if (trs_tables_ready) {
+        unsigned int k = trs_hash_lower(tag, 2166136261u) % TRS_TAG_SLOTS;
+        while (trs_tag_table[k] != NULL) {
+            if (xmlStrcasecmp(tag, BAD_CAST trs_tag_table[k]->name) == 0)
+                return(trs_tag_table[k]);
+            k = (k + 1) % TRS_TAG_SLOTS;
+        }
+        return(NULL);
+    }
 
     return((const htmlElemDesc *) bsearch(tag, html40ElementTable,
                 sizeof(html40ElementTable) / sizeof(htmlElemDesc),
@@ -1327,6 +1423,20 @@ htmlCheckAutoClose(const xmlChar * newtag, const xmlChar * oldtag)
     htmlStartCloseEntry key;
     void *res;
 
+    if (trs_tables_ready) {
+        /* the pairs are compared with strcmp (case-sensitive): the ASCII-folding hash only
+           selects the slot */
+        unsigned int h = trs_hash_lower(oldtag, 2166136261u);
+        unsigned int k = trs_hash_lower(newtag, (h ^ 0xff) * 16777619u) % TRS_CLOSE_SLOTS;
+        while (trs_close_table[k] != NULL) {
+            if (strcmp((const char *) oldtag, trs_close_table[k]->oldTag) == 0 &&
+                strcmp((const char *) newtag, trs_close_table[k]->newTag) == 0)
+                return(1);
+            k = (k + 1) % TRS_CLOSE_SLOTS;
+        }
+        return(0);
+    }
+
     key.oldTag = (const char *) oldtag;
     key.newTag = (const char *) newtag;
     res = bsearch(&key, htmlStartClose,
@@ -1334,6 +1444,50 @@ htmlCheckAutoClose(const xmlChar * newtag, const xmlChar * oldtag)
             sizeof(htmlStartCloseEntry), htmlCompareStartClose);
     return(res != NULL);
 }
+
+/* rustfilatura: compare the hash lookups with bsearch over all names (lower/upper/mixed case,
+   all pairs for auto-close) and some non-names; returns the number of mismatches */
+int
+trs_html_lookup_selftest(void) {
+    const char *extra[] = { "", "x", "foo", "tbodyx", "p ", "ruby", "main", "section", "svg", "math", "template" };
+    size_t ne = sizeof(html40ElementTable) / sizeof(htmlElemDesc);
+    size_t nx = sizeof(extra) / sizeof(extra[0]);
+    size_t nn = ne + nx, i, j;
+    int bad = 0, variant;
+    char buf[64];
+    trs_html_build_lookup_tables();
+    for (i = 0; i < nn; i++) {
+        const char *name = i < ne ? html40ElementTable[i].name : extra[i - ne];
+        for (variant = 0; variant < 3; variant++) {
+            size_t k;
+            for (k = 0; name[k] && k < sizeof(buf) - 1; k++) {
+                char c = name[k];
+                if (variant == 1 || (variant == 2 && k % 2 == 0))
+                    c = (c >= 'a' && c <= 'z') ? c - 32 : c;
+                buf[k] = c;
+            }
+            buf[k] = 0;
+            if (htmlTagLookup(BAD_CAST buf) != bsearch(buf, html40ElementTable, ne, sizeof(htmlElemDesc), htmlCompareTags))
+                bad++;
+        }
+        for (j = 0; j < nn; j++) {
+            const char *other = j < ne ? html40ElementTable[j].name : extra[j - ne];
+            htmlStartCloseEntry key;
+            int want;
+            key.oldTag = name;
+            key.newTag = other;
+            want = bsearch(&key, htmlStartClose, sizeof(htmlStartClose) / sizeof(htmlStartCloseEntry),
+                           sizeof(htmlStartCloseEntry), htmlCompareStartClose) != NULL;
+            if (htmlCheckAutoClose(BAD_CAST other, BAD_CAST name) != want)
+                bad++;
+        }
+    }
+    for (i = 0; i < sizeof(htmlStartClose) / sizeof(htmlStartCloseEntry); i++)
+        if (!htmlCheckAutoClose(BAD_CAST htmlStartClose[i].newTag, BAD_CAST htmlStartClose[i].oldTag))
+            bad++;
+    return bad;
+}
+
 
 /**
  * htmlAutoCloseOnClose:
@@ -2647,6 +2801,47 @@ htmlParseData(htmlParserCtxtPtr ctxt, htmlAsciiMask mask,
                 break;
             }
 
+            /*
+             * rustfilatura patch: skip a run of bytes the loop below only counts (ASCII, not in
+             * the mask, not '&', NUL, CR or LF) in a tight loop. It stops more than 64 bytes
+             * before the end unless at EOF, so the grow check above runs as before.
+             */
+            if (ncr == 0) {
+                unsigned long long stop =
+                    ((unsigned long long) mask[1] << 32) | mask[0] |
+                    (1ULL << '&') | (1ULL << '\n') | (1ULL << '\r') | 1ULL;
+                size_t lim = eof ? avail : (avail > 65 ? avail - 65 : 0);
+                size_t k = 0;
+                int chars = 0;
+                int utf8 = (input->flags & XML_INPUT_HAS_ENCODING) != 0;
+
+                while (k < lim) {
+                    unsigned c = in[k];
+
+                    if (c < 64) {
+                        if ((stop >> c) & 1)
+                            break;
+                        k++;
+                    } else if (c < 0x80) {
+                        k++;
+                    } else {
+                        /* a valid character only advances (see the default case) */
+                        int sz = utf8 ? trs_utf8_valid_len(in + k, avail - k) : 0;
+
+                        if (sz <= 0)
+                            break;
+                        k += sz;
+                    }
+                    chars++;
+                }
+                if (k > 0) {
+                    in += k;
+                    avail -= k;
+                    col += chars;
+                    continue;
+                }
+            }
+
             cur = *in;
             size = 1;
             col += 1;
@@ -3072,8 +3267,23 @@ htmlParseCharData(htmlParserCtxtPtr ctxt, int partial) {
                         0xFFFFFFFF, 0xFFFFFFFF
                     };
                     cur = *in;
-                    if ((1u << (cur & 0x1F)) & mask[cur >> 5])
-                        break;
+                    if ((1u << (cur & 0x1F)) & mask[cur >> 5]) {
+                        /* rustfilatura patch: a valid UTF-8 character only advances (see
+                           the default case), unless the grow check is due */
+                        int sz;
+
+                        if ((cur < 0x80) ||
+                            ((input->flags & XML_INPUT_HAS_ENCODING) == 0) ||
+                            ((!eof) && (avail <= 64)))
+                            break;
+                        sz = trs_utf8_valid_len(in, avail);
+                        if (sz <= 0)
+                            break;
+                        col += 1;
+                        in += sz;
+                        avail -= sz;
+                        continue;
+                    }
                     col += 1;
                     in += 1;
                     avail -= 1;
