@@ -132,8 +132,10 @@ Everything below is compared with the Python libraries, output for output:
 The reference is trafilatura 2.4.0 running on CPython 3.12 with lxml 6.2.1 (libxml2 2.14.6), the setup the
 parity tests use. Python's Unicode tables and lxml's bundled libxml2 change between versions, which can change
 trafilatura's own output; rustfilatura's behaviour is fixed to that reference. On Windows, lxml 6.2.1's wheels
-bundle libxml2 2.11.9, so trafilatura parses some documents differently there; rustfilatura gives the reference
-results on every platform, and CI checks its Windows build against trafilatura's results saved on Linux.
+bundle libxml2 2.11.9, so trafilatura parses some documents differently there; rustfilatura's extraction gives the
+reference results on every platform (CI checks its Windows build against trafilatura's results saved on Linux).
+`load_html` returns a tree parsed by the installed lxml, as trafilatura's does, so on Windows it and the calls on
+its tree match trafilatura on Windows.
 
 Known differences:
 
