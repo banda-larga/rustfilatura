@@ -644,6 +644,7 @@ pub struct LocalTz {
     pub daylight: bool,
 }
 
+#[cfg(not(windows))]
 fn localtime(t: i64) -> Option<libc::tm> {
     unsafe {
         let tt: libc::time_t = t as libc::time_t;
@@ -655,6 +656,22 @@ fn localtime(t: i64) -> Option<libc::tm> {
     }
 }
 
+/// localtime() of the CRT (time.localtime on Windows); fails before 1970 like CPython's
+#[cfg(windows)]
+fn localtime(t: i64) -> Option<libc::tm> {
+    extern "C" {
+        fn _localtime64_s(tm: *mut libc::tm, time: *const i64) -> libc::c_int;
+    }
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if _localtime64_s(&mut tm, &t) != 0 {
+            return None;
+        }
+        Some(tm)
+    }
+}
+
+#[cfg(not(windows))]
 fn tm_zone(tm: &libc::tm) -> String {
     if tm.tm_zone.is_null() {
         return String::new();
@@ -662,6 +679,7 @@ fn tm_zone(tm: &libc::tm) -> String {
     unsafe { std::ffi::CStr::from_ptr(tm.tm_zone).to_string_lossy().into_owned() }
 }
 
+#[cfg(not(windows))]
 pub fn local_tz() -> &'static LocalTz {
     static TZ: std::sync::OnceLock<LocalTz> = std::sync::OnceLock::new();
     TZ.get_or_init(|| {
@@ -682,6 +700,55 @@ pub fn local_tz() -> &'static LocalTz {
             LocalTz { tzname: (janname, julyname), std_offset: janoff, dst_offset: julyoff, daylight: true }
         } else {
             LocalTz { tzname: (julyname, janname), std_offset: julyoff, dst_offset: janoff, daylight: janoff != julyoff }
+        }
+    })
+}
+
+/// CPython on Windows (init_timezone, HAVE_DECL_TZNAME and MS_WINDOWS): timezone and daylight
+/// from the CRT after tzset(), altzone = timezone - 3600, tzname from GetTimeZoneInformation
+#[cfg(windows)]
+pub fn local_tz() -> &'static LocalTz {
+    #[repr(C)]
+    struct SystemTime {
+        w: [u16; 8],
+    }
+    #[repr(C)]
+    struct TimeZoneInformation {
+        bias: i32,
+        standard_name: [u16; 32],
+        standard_date: SystemTime,
+        standard_bias: i32,
+        daylight_name: [u16; 32],
+        daylight_date: SystemTime,
+        daylight_bias: i32,
+    }
+    extern "C" {
+        fn _tzset();
+        fn _get_timezone(seconds: *mut libc::c_long) -> libc::c_int;
+        fn _get_daylight(hours: *mut libc::c_int) -> libc::c_int;
+    }
+    extern "system" {
+        fn GetTimeZoneInformation(info: *mut TimeZoneInformation) -> u32;
+    }
+    fn wide(s: &[u16]) -> String {
+        let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+        String::from_utf16_lossy(&s[..end])
+    }
+    static TZ: std::sync::OnceLock<LocalTz> = std::sync::OnceLock::new();
+    TZ.get_or_init(|| unsafe {
+        _tzset();
+        let mut timezone: libc::c_long = 0;
+        let mut daylight: libc::c_int = 0;
+        _get_timezone(&mut timezone);
+        _get_daylight(&mut daylight);
+        let mut info: TimeZoneInformation = std::mem::zeroed();
+        GetTimeZoneInformation(&mut info);
+        let timezone = timezone as i64;
+        LocalTz {
+            tzname: (wide(&info.standard_name), wide(&info.daylight_name)),
+            std_offset: -timezone,
+            dst_offset: -(timezone - 3600),
+            daylight: daylight != 0,
         }
     })
 }

@@ -17,6 +17,7 @@ jobs:
           - { os: ubuntu-24.04-arm, target: aarch64 }
           - { os: macos-latest, target: aarch64 }
           - { os: macos-15-intel, target: x86_64 }
+          - { os: windows-latest, target: x64 }
     steps:
       - uses: actions/checkout@v4
       - uses: PyO3/maturin-action@v1
@@ -42,6 +43,10 @@ jobs:
           - { os: ubuntu-24.04-arm, target: aarch64 }
           - { os: macos-latest, target: aarch64 }
           - { os: macos-15-intel, target: x86_64 }
+          - { os: windows-latest, target: x64 }
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
