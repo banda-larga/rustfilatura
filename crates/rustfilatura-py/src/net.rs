@@ -659,6 +659,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(spider_is_still_navigation, m)?)?;
     m.add_function(wrap_pyfunction!(spider_process_links, m)?)?;
     m.add_function(wrap_pyfunction!(spider_constants, m)?)?;
+    m.add_function(wrap_pyfunction!(spider_is_target_language, m)?)?;
     m.add_function(wrap_pyfunction!(sitemaps_run, m)?)?;
     m.add_function(wrap_pyfunction!(sitemaps_lang_candidates, m)?)?;
     m.add_function(wrap_pyfunction!(sitemaps_constants, m)?)?;
@@ -978,4 +979,10 @@ pub fn downloads_constants(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     d.set_item("CURL_PROXY_VARS", ("tuple", rustfilatura::downloads::CURL_PROXY_VARS.to_vec()))?;
     d.set_item("CURL_SSL_ERRORS", ("set", rustfilatura::downloads::CURL_SSL_ERRORS.to_vec()))?;
     Ok(d)
+}
+
+#[pyfunction]
+#[pyo3(signature = (htmlstring, language=None))]
+pub fn spider_is_target_language(py: Python<'_>, htmlstring: crate::PyStr, language: Option<String>) -> bool {
+    py.allow_threads(|| rustfilatura::spider::is_target_language(&htmlstring, language.as_deref()))
 }

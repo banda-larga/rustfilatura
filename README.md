@@ -143,8 +143,10 @@ Known differences:
 - `UrlStore.urldict` is a read-only snapshot of the native store.
 - Log records of the native code (extraction, downloads, crawling) are not emitted through Python's `logging` (CLI
   stderr differs; stdout and exit codes do not).
-- Optional trafilatura extras are treated as not installed (py3langid, brotli, zstd, pycurl, PySocks):
-  results equal trafilatura's without them.
+- Of trafilatura's optional extras, py3langid is used when installed (language filter with `target_language`, the
+  detected language in the metadata, the crawler's language check: identical to trafilatura with py3langid, tested
+  in CI). The others are treated as not installed (brotli, zstd, pycurl, PySocks): results equal trafilatura's
+  without them.
 - A pickled `UrlStore` uses its own format.
 - Characters U+100000–U+1007FF are used internally to carry lone surrogates.
 

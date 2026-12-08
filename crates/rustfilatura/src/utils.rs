@@ -755,11 +755,57 @@ pub fn language_code(value: Option<&str>) -> Option<String> {
     None
 }
 
-/// LANGID_FLAG: py3langid is an optional dependency, absent in a default install
-pub const LANGID_FLAG: bool = false;
+/// The language detector (py3langid in trafilatura, an optional dependency): `classify`
+/// returns the language of a text, `languages` are the codes it can return. Installed by the
+/// Python package when py3langid is importable; absent otherwise (LANGID_FLAG False).
+pub struct LangDetector {
+    pub classify: Box<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    pub languages: std::collections::HashSet<String>,
+}
 
-pub fn language_classifier(_temp_text: &str, _temp_comments: &str) -> Option<String> {
-    None
+static LANG_DETECTOR: std::sync::RwLock<Option<std::sync::Arc<LangDetector>>> = std::sync::RwLock::new(None);
+
+pub fn set_lang_detector(detector: Option<LangDetector>) {
+    *LANG_DETECTOR.write().unwrap_or_else(|e| e.into_inner()) = detector.map(std::sync::Arc::new);
+}
+
+fn lang_detector() -> Option<std::sync::Arc<LangDetector>> {
+    LANG_DETECTOR.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// LANGID_FLAG: a language detector is installed
+pub fn langid_flag() -> bool {
+    lang_detector().is_some()
+}
+
+/// language_classifier(temp_text, temp_comments): the language of the longer of the two
+pub fn language_classifier(temp_text: &str, temp_comments: &str) -> Option<String> {
+    let d = lang_detector()?;
+    if pystr::len(temp_text) > pystr::len(temp_comments) {
+        (d.classify)(temp_text)
+    } else {
+        (d.classify)(temp_comments)
+    }
+}
+
+/// detectable_languages(): None without a detector
+pub fn detectable_languages() -> Option<std::collections::HashSet<String>> {
+    lang_detector().map(|d| d.languages.clone())
+}
+
+/// language_filter(temp_text, temp_comments, target_language, docmeta) -> is_not_target
+pub fn language_filter(temp_text: &str, temp_comments: &str, target_language: &str, language: &mut Option<String>) -> bool {
+    let detected = language_classifier(temp_text, temp_comments);
+    if detected.is_some() {
+        *language = detected.clone();
+    }
+    if let Some(available) = detectable_languages() {
+        if !available.contains(target_language) {
+            // the detector can never return this language: no filtering
+            return false;
+        }
+    }
+    matches!(detected, Some(d) if d != target_language)
 }
 
 /// textfilter(element)

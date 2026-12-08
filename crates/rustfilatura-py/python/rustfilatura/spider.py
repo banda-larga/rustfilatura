@@ -105,8 +105,10 @@ def get_rules(base_url: str, config: ConfigParser = DEFAULT_CONFIG) -> RobotFile
 
 
 def is_target_language(htmlstring: str, language: str | None) -> bool:
-    """Language checks are bypassed: py3langid is not available."""
-    return True
+    """Run a baseline extraction and use a language detector to
+    check if the content matches the target language.
+    Return True if language checks are bypassed."""
+    return _native.spider_is_target_language(htmlstring, language)
 
 
 CrawlParameters = _native.CrawlParameters

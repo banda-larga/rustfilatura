@@ -328,3 +328,16 @@ Test corpora: `ref/trafilatura/tests/cache` (117 html), `ref/trafilatura/tests/e
   Benchmark (150 pages): trafilatura_sequence 2.5x, extract_author 2.8x, catstags 2.4x, basic_cleaning 2.1x,
   block_text/parse_license_element 2.7x faster; extract_url/language/opengraph/examine_meta 2-6x slower (a page copy
   costs ~0.3 ms, lxml finds microseconds); _prepare_tree 0.8x (its result is rebuilt node by node in Python).
+
+### 2026-12-08 (cont.) platforms, py3langid
+- CI parity on every wheel platform: ubuntu-latest, ubuntu-24.04-arm (aarch64, tpidr_el0 allocator path),
+  macos-latest, macos-15-intel (macos-13 was retired in Dec 2025; macos-15-intel is the last Intel image). The wheel
+  workflow builds aarch64 Linux natively and tests each built wheel against trafilatura before publishing.
+- py3langid: when importable, rustfilatura.utils registers it as the native language detector
+  (utils::set_lang_detector; the native code calls it with the GIL, also from extract_many threads). LANGID_FLAG is
+  now a runtime check: check_html_lang only in fast mode or without detector, language_filter as in trafilatura,
+  the detected language in the metadata (the elif branch the constant had made unreachable), spider
+  is_target_language. tools/langid_test.py (CI job with py3langid): 3,600 checks, 0 differences, 1,396 pages
+  filtered by language.
+- Windows: not built yet. libxml2 needs a Windows config and libiconv (lxml's Windows wheels link it statically);
+  only workable through CI iterations.

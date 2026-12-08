@@ -238,9 +238,22 @@ pub fn get_rules(base_url: &str, config: &Config) -> Option<RobotFileParser> {
     parse_robots(&robots_url, &data)
 }
 
-/// is_target_language: py3langid is not installed, the check is bypassed
-pub fn is_target_language(_htmlstring: &str, _language: Option<&str>) -> bool {
-    true
+/// is_target_language(htmlstring, language): baseline text classified by the language detector;
+/// true when the check is bypassed (no detector, no language, or one it cannot return)
+pub fn is_target_language(htmlstring: &str, language: Option<&str>) -> bool {
+    let Some(language) = language.filter(|l| !l.is_empty()) else { return true };
+    if htmlstring.is_empty() || !crate::utils::langid_flag() {
+        return true;
+    }
+    if !crate::utils::detectable_languages().is_some_and(|a| a.contains(language)) {
+        return true;
+    }
+    let _scope = crate::dom::ArenaScope::new();
+    let text = match crate::baseline::baseline(HtmlInput::Str(htmlstring)) {
+        Ok((_, text, _)) => text,
+        Err(_) => return true,
+    };
+    crate::utils::language_classifier(&text, "").as_deref() == Some(language)
 }
 
 /// is_still_navigation(todo)

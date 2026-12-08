@@ -998,9 +998,27 @@ fn fix_relative_urls(py: Python<'_>, baseurl: &str, url: &str) -> PyResult<Strin
     rustfilatura::courlan::fix_relative_urls(baseurl, url).map_err(|e| to_py_err(py, e))
 }
 
+/// set_language_detector(classify, languages): the language detector the native pipeline uses
+/// (py3langid when installed); classify(None) removes it
+#[pyfunction]
+#[pyo3(signature = (classify, languages=None))]
+fn set_language_detector(classify: Option<Py<PyAny>>, languages: Option<Vec<String>>) {
+    let detector = classify.map(|f| rustfilatura::utils::LangDetector {
+        classify: Box::new(move |text: &str| {
+            Python::with_gil(|py| {
+                let arg = str_to_py(py, text).ok()?;
+                f.call1(py, (arg,)).ok()?.extract::<String>(py).ok()
+            })
+        }),
+        languages: languages.unwrap_or_default().into_iter().collect(),
+    });
+    rustfilatura::utils::set_lang_detector(detector);
+}
+
 #[pymodule]
 fn _rustfilatura(m: &Bound<'_, PyModule>) -> PyResult<()> {
     internals::register(m)?;
+    m.add_function(wrap_pyfunction!(set_language_detector, m)?)?;
     m.add_class::<PyLruCache>()?;
     m.add("LRU_TEST", PyLruCache { inner: rustfilatura::dedup::LRU_TEST.clone() })?;
     m.add_function(wrap_pyfunction!(bare_extraction, m)?)?;

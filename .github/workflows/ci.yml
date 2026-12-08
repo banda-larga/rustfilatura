@@ -42,3 +42,24 @@ jobs:
         run: |
           ls /tmp/trafilatura/tests/cache/*.html | head -80 > /tmp/internals_pages.txt
           python -W ignore tools/internals_test.py /tmp/internals_pages.txt
+
+  parity-langid:
+    # trafilatura with its optional language detector: target_language filtering, detected language
+    name: parity with trafilatura + py3langid
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and install
+        run: |
+          python -m pip install --upgrade pip
+          pip install "trafilatura==2.4.0" "lxml==6.2.1" py3langid maturin
+          pip install -v .
+      - name: Compare with trafilatura
+        run: |
+          git clone --depth 1 --branch v2.4.0 https://github.com/adbar/trafilatura /tmp/trafilatura
+          ls /tmp/trafilatura/tests/cache/*.html /tmp/trafilatura/tests/eval/*.html | head -150 > /tmp/pages.txt
+          python -W ignore tools/langid_test.py /tmp/pages.txt

@@ -19,13 +19,25 @@ from urllib.parse import urlsplit
 # optional modules are absent in the reference environment of the port
 HAS_BROTLI = False
 HAS_ZSTD = False
-LANGID_FLAG = False
 cchardet_detect = None  # type: ignore[assignment]
+
+# language identification: py3langid when installed (as in trafilatura); the native pipeline
+# calls it through the detector registered below
+try:
+    import py3langid
+
+    LANGID_FLAG = True
+except ImportError:
+    LANGID_FLAG = False
 
 from lxml.etree import Comment, ElementDefaultClassLookup, ProcessingInstruction, _Element, strip_tags
 from lxml.html import HtmlComment, HtmlElement, HtmlEntity, HTMLParser, HtmlProcessingInstruction, fromstring
 
 from ._rustfilatura import fix_relative_urls
+from ._rustfilatura import set_language_detector as _set_language_detector
+
+if LANGID_FLAG:
+    _set_language_detector(lambda text: py3langid.classify(text)[0], [lang for lang, _ in py3langid.rank("")])
 
 try:
     from urllib3.response import HTTPResponse

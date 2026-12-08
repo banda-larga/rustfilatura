@@ -10,7 +10,7 @@ use crate::lazy_re;
 use crate::main_extractor::{elem_text, extract_comments, extract_content, DEFERRED_ATTR};
 use crate::pystr;
 use crate::settings::{sanitize_source, Document, Extractor, Focus};
-use crate::utils::{check_html_lang, copy_clean_tree, document_base_url, load_html, normalize_unicode, HtmlInput, LANGID_FLAG};
+use crate::utils::{check_html_lang, copy_clean_tree, document_base_url, langid_flag, load_html, normalize_unicode, HtmlInput};
 use crate::xmlout::{build_json_output, control_xml_output, delete_element, keeps_empty, xmltocsv, xmltotxt, META_ATTRIBUTES};
 use crate::xpath::XPath;
 use crate::xpaths_gen as xp;
@@ -281,7 +281,7 @@ pub fn bare_extraction(
         };
         let mut tree = if let HtmlInput::Tree(_) = input { copy_clean_tree(tree)? } else { tree };
         if let Some(lang) = options.lang.as_deref().filter(|l| !l.is_empty()) {
-            if (options.fast || !LANGID_FLAG) && !check_html_lang(tree, lang, false) {
+            if (options.fast || !langid_flag()) && !check_html_lang(tree, lang, false) {
                 return Err(Error::value("wrong HTML meta language"));
             }
         }
@@ -344,12 +344,13 @@ pub fn bare_extraction(
             return Err(Error::value("duplicate document"));
         }
         if let Some(lang) = options.lang.as_deref().filter(|l| !l.is_empty()) {
-            // language_filter: no detector installed -> keep the document
-            let _ = lang;
-            let detected = crate::utils::language_classifier(&temp_text, &temp_comments);
-            if detected.is_some() {
-                document.language = detected;
+            // sanity check on language (the detected language is kept in the metadata)
+            if crate::utils::language_filter(&temp_text, &temp_comments, lang, &mut document.language) {
+                return Err(Error::value("wrong language"));
             }
+        } else if options.with_metadata && langid_flag() {
+            // pass the detected language along with the metadata
+            document.language = crate::utils::language_classifier(&temp_text, &temp_comments);
         }
         Ok(Some((document, postbody, temp_text, commentsbody, temp_comments)))
     })();
