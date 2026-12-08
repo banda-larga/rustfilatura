@@ -14,9 +14,9 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, target: x86_64 }
-          - { os: ubuntu-latest, target: aarch64 }
+          - { os: ubuntu-24.04-arm, target: aarch64 }
           - { os: macos-latest, target: aarch64 }
-          - { os: macos-13, target: x86_64 }
+          - { os: macos-15-intel, target: x86_64 }
     steps:
       - uses: actions/checkout@v4
       - uses: PyO3/maturin-action@v1
@@ -28,6 +28,42 @@ jobs:
         with:
           name: wheel-${{ matrix.os }}-${{ matrix.target }}
           path: dist
+
+  test-wheels:
+    # each built wheel, installed as users get it, against trafilatura on its own platform
+    name: test wheel ${{ matrix.target }} (${{ matrix.os }})
+    needs: [wheels]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64 }
+          - { os: macos-latest, target: aarch64 }
+          - { os: macos-15-intel, target: x86_64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}-${{ matrix.target }}
+          path: dist
+      - name: Install the wheel and the reference
+        run: |
+          python -m pip install --upgrade pip
+          pip install "trafilatura==2.4.0" "lxml==6.2.1"
+          pip install --no-index --find-links dist rustfilatura
+      - name: Compare with trafilatura
+        run: |
+          git clone --depth 1 --branch v2.4.0 https://github.com/adbar/trafilatura "$RUNNER_TEMP/trafilatura"
+          ls "$RUNNER_TEMP"/trafilatura/tests/cache/*.html | head -150 > "$RUNNER_TEMP/pages.txt"
+          # run from outside the checkout: the installed wheel, not the source tree, is imported
+          cd "$RUNNER_TEMP"
+          python -W ignore "$GITHUB_WORKSPACE/tools/pyapi_test.py" pages.txt
+          python -W ignore "$GITHUB_WORKSPACE/tools/internals_test.py" pages.txt 40 metadata,baseline,core,tree_copy,tree_reader
 
   sdist:
     runs-on: ubuntu-latest
@@ -45,7 +81,7 @@ jobs:
   publish:
     # PyPI trusted publishing: configure the project on pypi.org first
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [wheels, sdist]
+    needs: [wheels, test-wheels, sdist]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
