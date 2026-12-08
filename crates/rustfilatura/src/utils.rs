@@ -1,7 +1,7 @@
 //! Port of trafilatura/utils.py
 
 use crate::dom::{self, Node, Tags};
-use crate::errors::{Error, ErrorKind, Result};
+use crate::errors::{Error, Result};
 use crate::lazy_re;
 use crate::pystr;
 use crate::settings::Extractor;

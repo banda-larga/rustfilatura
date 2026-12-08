@@ -317,3 +317,14 @@ Test corpora: `ref/trafilatura/tests/cache` (117 html), `ref/trafilatura/tests/e
   catches ValueError); extract_links(None); is_plausible_sitemap with bytes; surrogates in sitemap content.
 - tools/internals_test.py (in CI): constants, functions, in-place tree effects, crawl store contents, live requests
   against a local server, courlan/htmldate on every corpus URL; 300 pages: 137,912 checks, 0 failures.
+- Speed of the internals: the first version flattened the caller's whole lxml document in Python on every call
+  (~4 ms per page: block_text on one paragraph re-walked the page). Now lxml trees are read in place: the `_c_node`
+  pointer of lxml's public LxmlElement struct (offset probed once on a test element, Python walk as fallback) and
+  dom::copy_foreign, which copies the libxml2 nodes with the same calls build_html_tree_nodes makes (proven equal:
+  349,706 tree comparisons on the corpus, tools/internals_test.py tree_copy; and the reader's description equals the
+  Python walk: tree_reader). In-place changes are reported by position in list(root.iter()). Functions that only read
+  the given element (block_text, parse_license_element, _spaced_text) transfer that subtree only. Also speeds up
+  extract()/bare_extraction() on lxml trees: 4.8x trafilatura (300 pages, identical output).
+  Benchmark (150 pages): trafilatura_sequence 2.5x, extract_author 2.8x, catstags 2.4x, basic_cleaning 2.1x,
+  block_text/parse_license_element 2.7x faster; extract_url/language/opengraph/examine_meta 2-6x slower (a page copy
+  costs ~0.3 ms, lxml finds microseconds); _prepare_tree 0.8x (its result is rebuilt node by node in Python).

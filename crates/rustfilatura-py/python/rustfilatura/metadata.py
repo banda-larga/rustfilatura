@@ -17,7 +17,7 @@ from lxml.etree import XPath
 from lxml.html import HtmlElement, tostring  # noqa: F401
 
 from . import _rustfilatura as _native
-from ._convert import build_constants, flatten_doc, native_input, to_document
+from ._convert import build_constants, flatten_doc, flatten_subtree, native_input, to_document
 from ._courlan import (  # noqa: F401
     extract_domain,
     get_base_url,
@@ -231,7 +231,8 @@ def extract_catstags(metatype: str, tree: HtmlElement) -> list[str]:
 def parse_license_element(element: HtmlElement, strict: bool = False) -> str | None:
     """Probe a link for identifiable free license cues.
     Parse the href attribute first and then the link text."""
-    flat, idx = flatten_doc(element)
+    # its href and block_text(element): the element alone is enough
+    flat, idx = flatten_subtree(element)
     return _native.metadata_parse_license_element(flat, idx, strict)
 
 

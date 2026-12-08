@@ -213,6 +213,9 @@ fn convert_input_mode(obj: &Bound<'_, PyAny>, lazy: bool) -> PyResult<OwnedInput
         return Ok(OwnedInput::Borrowed { _owner: obj.clone().unbind(), ptr: data.as_ptr(), len: data.len(), is_str: false });
     }
     if let Ok(t) = obj.downcast::<PyTuple>() {
+        if t.len() == 3 && t.get_item(0)?.extract::<String>().ok().as_deref() == Some("__lxml__") {
+            return Ok(OwnedInput::Tree(tree_input(obj, 0)?.0));
+        }
         if t.len() == 2 && t.get_item(0)?.extract::<String>().ok().as_deref() == Some("__tree__") {
             let list = t.get_item(1)?;
             let list = list.downcast::<PyList>()?;
@@ -243,6 +246,113 @@ fn convert_input_mode(obj: &Bound<'_, PyAny>, lazy: bool) -> PyResult<OwnedInput
         }
     }
     Err(PyTypeError::new_err(format!("incompatible input type: {}", obj.get_type().name()?)))
+}
+
+
+// --- lxml trees read in place ----------------------------------------------------------------------
+
+/// Offset of `_c_node` in lxml's element objects (public struct LxmlElement: PyObject_HEAD,
+/// _doc, _c_node, _tag), checked once on a probe element; None: use the Python walk.
+static LXML_NODE_OFFSET: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+
+fn lxml_node(py: Python<'_>, el: &Bound<'_, PyAny>) -> Option<*const std::ffi::c_void> {
+    let offset = (*LXML_NODE_OFFSET.get_or_init(|| {
+        let probe = py.import("lxml.etree").ok()?.getattr("Element").ok()?.call1(("trsprobe",)).ok()?;
+        let base = probe.as_ptr() as *const u8;
+        // the documented position first; the others only if it does not hold the node
+        for off in [24usize, 16, 32] {
+            let p = unsafe { *(base.add(off) as *const *const std::ffi::c_void) };
+            if unsafe { rustfilatura::dom::is_element_named(p, "trsprobe") } {
+                return Some(off);
+            }
+        }
+        None
+    }))?;
+    let etree = py.import("lxml.etree").ok()?;
+    if !el.is_instance(&etree.getattr("_Element").ok()?).ok()? {
+        return None;
+    }
+    let p = unsafe { *((el.as_ptr() as *const u8).add(offset) as *const *const std::ffi::c_void) };
+    if p.is_null() {
+        return None;
+    }
+    Some(p)
+}
+
+pub(crate) fn lxml_node_pub(py: Python<'_>, el: &Bound<'_, PyAny>) -> Option<*const std::ffi::c_void> {
+    lxml_node(py, el)
+}
+
+fn parse_flat(t: &Bound<'_, PyTuple>) -> PyResult<Vec<FlatNode>> {
+    let list = t.get_item(1)?;
+    let list = list.downcast::<PyList>()?;
+    let mut nodes = Vec::with_capacity(list.len());
+    for item in list.iter() {
+        let tup = item.downcast::<PyTuple>()?;
+        let kind = match tup.get_item(0)?.extract::<u8>()? {
+            0 => FlatKind::Element,
+            1 => FlatKind::Text,
+            2 => FlatKind::Comment,
+            3 => FlatKind::Pi,
+            _ => FlatKind::Entity,
+        };
+        let parent: isize = tup.get_item(1)?.extract()?;
+        let name = opt_string(Some(&tup.get_item(2)?))?.unwrap_or_default();
+        let mut attrs = Vec::new();
+        let a = tup.get_item(3)?;
+        if !a.is_none() {
+            for kv in a.downcast::<PyList>()?.iter() {
+                let kv = kv.downcast::<PyTuple>()?;
+                attrs.push((py_to_string(&kv.get_item(0)?)?, py_to_string(&kv.get_item(1)?)?));
+            }
+        }
+        let content = opt_string(Some(&tup.get_item(4)?))?;
+        nodes.push(FlatNode { kind, parent, name, attrs, content });
+    }
+    Ok(nodes)
+}
+
+/// A tree argument built in the current arena: (copy of the element to operate on, node of
+/// each flattened position). lxml trees are copied directly from their libxml2 nodes when
+/// possible (the same tree as building from the flattened description).
+pub(crate) fn build_tree_arg(obj: &Bound<'_, PyAny>, idx: usize) -> PyResult<(Node, Vec<Node>)> {
+    let py = obj.py();
+    if let Ok(t) = obj.downcast::<PyTuple>() {
+        if t.len() == 3 && t.get_item(0)?.extract::<String>().ok().as_deref() == Some("__lxml__") {
+            let el = t.get_item(1)?;
+            let whole: bool = t.get_item(2)?.extract()?;
+            if let Some(p) = lxml_node(py, &el) {
+                if let Some(built) = unsafe { rustfilatura::dom::copy_foreign(p, whole) }.map_err(|e| to_py_err(py, e))? {
+                    return Ok(built);
+                }
+            }
+        }
+    }
+    let (nodes, idx) = tree_input(obj, idx)?;
+    let (_, all) = rustfilatura::dom::build_html_tree_nodes(&nodes).map_err(|e| to_py_err(py, e))?;
+    let node = *all.get(idx).ok_or_else(|| PyValueError::new_err("element index out of range"))?;
+    Ok((node, all))
+}
+
+/// A tree argument: ("__lxml__", element, whole_doc) (read in place, Python walk as fallback) or
+/// a flattened tree with the index of the element to operate on.
+pub(crate) fn tree_input(obj: &Bound<'_, PyAny>, idx: usize) -> PyResult<(Vec<FlatNode>, usize)> {
+    let py = obj.py();
+    let t = obj.downcast::<PyTuple>().map_err(|_| PyTypeError::new_err("expected a tree"))?;
+    let tag: String = t.get_item(0)?.extract()?;
+    if tag == "__lxml__" {
+        let el = t.get_item(1)?;
+        let whole: bool = t.get_item(2)?.extract()?;
+        if let Some(p) = lxml_node(py, &el) {
+            if let Some(found) = unsafe { rustfilatura::dom::flatten_foreign(p, whole) } {
+                return Ok(found);
+            }
+        }
+        let fallback = py.import("rustfilatura._convert")?.getattr("_flatten_fallback")?.call1((el, whole))?;
+        let (flat, i): (Bound<'_, PyTuple>, usize) = fallback.extract()?;
+        return Ok((parse_flat(&flat)?, i));
+    }
+    Ok((parse_flat(t)?, idx))
 }
 
 /// Run `f` with the input loaded into the current arena

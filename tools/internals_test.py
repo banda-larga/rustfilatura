@@ -110,6 +110,46 @@ def trees(path):
     return a, b
 
 
+def test_tree_reader(pages):
+    "the native reader of lxml trees gives exactly the Python walk's description"
+    from rustfilatura import _rustfilatura as native
+    from rustfilatura._convert import _flatten_fallback
+
+    def py_walk(el, whole):
+        flat, idx = _flatten_fallback(el, whole)
+        return [tuple(list(e)[:3] + [list(e[3]) if e[3] is not None else None, e[4]]) for e in flat[1]], idx
+
+    def rs_walk(el, whole):
+        nodes, idx = native._debug_tree_input(("__lxml__", el, whole))
+        return [(k, p, n, [tuple(a) for a in at] if at is not None else None, c) for k, p, n, at, c in nodes], idx
+
+    for p in pages:
+        ta, _ = trees(p)
+        if ta is None:
+            continue
+        for el in [ta] + list(ta.iter())[::7]:
+            if not isinstance(el.tag, str):
+                continue
+            for whole in (True, False):
+                a, b = py_walk(el, whole), rs_walk(el, whole)
+                a = ([(k, pa, n, [tuple(x) for x in at] if at is not None else None, c) for k, pa, n, at, c in a[0]], a[1])
+                check(f"tree reader {p} {el.tag} whole={whole}", a, b)
+
+
+def test_tree_copy(pages):
+    "the direct native copy of lxml trees equals the copy built from the flattened description"
+    from rustfilatura import _rustfilatura as native
+
+    for p in pages:
+        ta, _ = trees(p)
+        if ta is None:
+            continue
+        for el in [ta] + list(ta.iter())[::5]:
+            if isinstance(el.tag, str):
+                for whole in (True, False):
+                    check(f"tree copy {p} {el.tag} whole={whole}", True, native._debug_copy_check(el, whole))
+
+
 def test_metadata(pages):
     tm = importlib.import_module("trafilatura.metadata")
     rm = importlib.import_module("rustfilatura.metadata")

@@ -9,27 +9,37 @@ from .settings import Document, Extractor
 
 
 def flatten_tree(root: HtmlElement) -> tuple:
-    """Describe an lxml tree node by node (pre-order, with parent indices) so that the
-    native side can rebuild it exactly, including separate text nodes."""
-    return _flatten(root, None)[0]
+    """Describe an lxml tree for the native side, which reads it in place (rebuilding it exactly,
+    including separate text nodes); see _flatten for the description it reproduces."""
+    return ("__lxml__", root, False)
 
 
 def flatten_doc(element: Any) -> tuple:
-    """Flatten the whole document of `element` (absolute XPath expressions see all of it, as
-    with lxml); returns (flattened tree, index of `element` in it)."""
-    flat, idx, _ = flatten_doc_objects(element)
-    return flat, idx
+    """The whole document of `element` (absolute XPath expressions see all of it, as with
+    lxml) for the native side; returns (tree argument, index argument)."""
+    return ("__lxml__", element, True), 0
+
+
+def flatten_subtree(element: Any) -> tuple:
+    """`element` and its tail only, for functions that never look outside the element (their
+    result cannot depend on the rest of the document); returns (tree argument, index argument)."""
+    return ("__lxml__", element, False), 0
 
 
 def flatten_doc_objects(element: Any) -> tuple:
-    """flatten_doc, also returning the lxml node of each index (None for text entries), so
-    that edits computed natively can be applied to the caller's tree."""
+    """flatten_doc, also returning the lxml nodes of the document in iter() order: native code
+    reports in-place changes by position in that list (see apply_sync)."""
     root = element.getroottree().getroot()
-    objects: list = []
-    flat, idx = _flatten(root, element, objects)
+    return ("__lxml__", element, True), 0, list(root.iter())
+
+
+def _flatten_fallback(element: Any, whole_doc: bool) -> tuple:
+    "The Python walk, for trees the native reader leaves to it: (flattened tree, index of element)."
+    root = element.getroottree().getroot() if whole_doc else element
+    flat, idx = _flatten(root, element)
     if idx is None:
         raise ValueError("element not found in its document")
-    return flat, idx, objects
+    return flat, idx
 
 
 def _flatten(root: Any, target: Any, objects: list | None = None) -> tuple:

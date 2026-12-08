@@ -667,6 +667,11 @@ impl Node {
     }
 
     #[inline]
+    pub fn is_text_node(self) -> bool {
+        matches!(self.node_type(), x::XML_TEXT_NODE | x::XML_CDATA_SECTION_NODE)
+    }
+
+    #[inline]
     pub fn is_pi(self) -> bool {
         self.node_type() == x::XML_PI_NODE
     }
@@ -2012,6 +2017,313 @@ pub struct FlatNode {
     pub name: String,
     pub attrs: Vec<(String, String)>,
     pub content: Option<String>,
+}
+
+/// build_html_tree_nodes(flatten_foreign(target, whole_doc)) in one pass: the native copy of an
+/// lxml tree, read in place, made with the same libxml2 calls in the same order, without the
+/// intermediate strings. Ok(None) where flatten_foreign returns None (the caller then uses the
+/// Python walk). Returns the copy of `target` and the node of each flattened position.
+///
+/// # Safety
+/// As flatten_foreign; called inside an ArenaScope.
+pub unsafe fn copy_foreign(target: *const c_void, whole_doc: bool) -> Result<Option<(Node, Vec<Node>)>> {
+    let target = target as *const x::xmlNode;
+    /// NUL-terminated UTF-8 (as the Python walk requires), or None
+    unsafe fn ok(p: *const u8) -> Option<*const u8> {
+        if p.is_null() {
+            return Some(b"\0".as_ptr());
+        }
+        std::str::from_utf8(CStr::from_ptr(p as *const c_char).to_bytes()).ok().map(|_| p)
+    }
+    /// "{href}name" for namespaced names (owned), else the name itself
+    unsafe fn qname(name: *const u8, ns: *mut x::xmlNs, buf: &mut Option<CString>) -> Option<*const u8> {
+        let name = ok(name)?;
+        if !ns.is_null() && !(*ns).href.is_null() {
+            let href = CStr::from_ptr(ok((*ns).href)? as *const c_char).to_str().ok()?;
+            let local = CStr::from_ptr(name as *const c_char).to_str().ok()?;
+            *buf = Some(CString::new(format!("{{{}}}{}", href, local)).ok()?);
+            return Some(buf.as_ref().unwrap().as_ptr() as *const u8);
+        }
+        Some(name)
+    }
+    if target.is_null() || (*target).type_ != x::XML_ELEMENT_NODE {
+        return Ok(None);
+    }
+    let root: *const x::xmlNode = if whole_doc {
+        let fdoc = (*target).doc;
+        if fdoc.is_null() {
+            return Ok(None);
+        }
+        let mut c = (*fdoc).children as *const x::xmlNode;
+        while !c.is_null() && (*c).type_ != x::XML_ELEMENT_NODE {
+            c = (*c).next;
+        }
+        let mut a = target;
+        while !a.is_null() && a != c {
+            a = (*a).parent;
+        }
+        if c.is_null() || a.is_null() {
+            return Ok(None);
+        }
+        c
+    } else {
+        target
+    };
+    let doc = x::htmlNewDocNoDtD(ptr::null(), ptr::null());
+    if (*doc).encoding.is_null() {
+        (*doc).encoding = x::xmlStrdup(b"UTF-8\0".as_ptr());
+    }
+    with_arena(|a| {
+        a.adopt_dict(doc);
+        a.register_doc(doc);
+    });
+    let mut ptrs: Vec<*mut x::xmlNode> = Vec::new();
+    let mut found: Option<usize> = None;
+    let mut stack: Vec<(*const x::xmlNode, isize)> = vec![(root, -1)];
+    let mut kids: Vec<*const x::xmlNode> = Vec::new();
+    let mut buf: Option<CString> = None;
+    let mut abuf: Option<CString> = None;
+    while let Some((n, parent)) = stack.pop() {
+        let node: *mut x::xmlNode = match (*n).type_ {
+            x::XML_ELEMENT_NODE => {
+                if n == target {
+                    found = Some(ptrs.len());
+                }
+                let Some(name) = qname((*n).name, (*n).ns, &mut buf) else { return Ok(None) };
+                let el = x::xmlNewDocNode(doc, ptr::null_mut(), name, ptr::null());
+                let mut a = (*n).properties;
+                while !a.is_null() {
+                    if (*a).type_ != x::XML_ATTRIBUTE_NODE {
+                        return Ok(None);
+                    }
+                    let c = (*a).children;
+                    let value = if c.is_null() {
+                        b"\0".as_ptr()
+                    } else if (*c).next.is_null() && (*c).type_ == x::XML_TEXT_NODE {
+                        match ok((*c).content) {
+                            Some(v) => v,
+                            None => return Ok(None),
+                        }
+                    } else {
+                        return Ok(None);
+                    };
+                    let Some(aname) = qname((*a).name, (*a).ns, &mut abuf) else { return Ok(None) };
+                    if !el.is_null() {
+                        x::xmlNewProp(el, aname, value);
+                    }
+                    a = (*a).next;
+                }
+                if !el.is_null() {
+                    kids.clear();
+                    let mut c = (*n).children as *const x::xmlNode;
+                    while !c.is_null() {
+                        kids.push(c);
+                        c = (*c).next;
+                    }
+                    let me = ptrs.len() as isize;
+                    for c in kids.iter().rev() {
+                        stack.push((*c, me));
+                    }
+                }
+                el
+            }
+            x::XML_TEXT_NODE | x::XML_CDATA_SECTION_NODE => match ok((*n).content) {
+                Some(c) => x::xmlNewDocText(doc, c),
+                None => return Ok(None),
+            },
+            x::XML_COMMENT_NODE => match ok((*n).content) {
+                Some(c) => x::xmlNewDocComment(doc, c),
+                None => return Ok(None),
+            },
+            x::XML_PI_NODE => match (ok((*n).name), ok((*n).content)) {
+                (Some(name), Some(c)) => x::xmlNewDocPI(doc, name, c),
+                _ => return Ok(None),
+            },
+            x::XML_ENTITY_REF_NODE => {
+                let Some(name) = ok((*n).name) else { return Ok(None) };
+                let r = CString::new(format!("&{};", CStr::from_ptr(name as *const c_char).to_str().unwrap_or(""))).unwrap();
+                x::xmlNewReference(doc, r.as_ptr() as *const u8)
+            }
+            _ => return Ok(None),
+        };
+        if node.is_null() {
+            return Err(Error::value("could not create node"));
+        }
+        if parent == -1 {
+            x::xmlDocSetRootElement(doc, node);
+        } else {
+            link_last(ptrs[parent as usize], node);
+        }
+        ptrs.push(node);
+    }
+    // root.tail: one text node after the root, as build_html_tree makes it
+    let mut c = (*root).next as *const x::xmlNode;
+    let mut tail: Option<Vec<u8>> = None;
+    while !c.is_null() {
+        match (*c).type_ {
+            x::XML_TEXT_NODE | x::XML_CDATA_SECTION_NODE => {
+                let Some(p) = ok((*c).content) else { return Ok(None) };
+                tail.get_or_insert_with(Vec::new).extend_from_slice(CStr::from_ptr(p as *const c_char).to_bytes());
+            }
+            x::XML_XINCLUDE_START | x::XML_XINCLUDE_END => {}
+            _ => break,
+        }
+        c = (*c).next;
+    }
+    if let Some(t) = tail {
+        let ct = CString::new(t).map_err(|_| Error::value("NUL in text"))?;
+        let node = x::xmlNewDocText(doc, ct.as_ptr() as *const u8);
+        let r = ptrs[0];
+        let mut last = r;
+        while !(*last).next.is_null() {
+            last = (*last).next;
+        }
+        (*node).parent = (*r).parent;
+        (*last).next = node;
+        (*node).prev = last;
+        (*doc).last = node;
+        ptrs.push(node);
+    }
+    let Some(t) = found else { return Ok(None) };
+    Ok(Some((Node(ptrs[t]), ptrs.into_iter().map(Node).collect())))
+}
+
+/// Is `p` the xmlNode of an element named `name`? (probing lxml's element layout)
+///
+/// # Safety
+/// `p` is null or points to readable memory at least as large as an xmlNode header.
+pub unsafe fn is_element_named(p: *const c_void, name: &str) -> bool {
+    let n = p as *const x::xmlNode;
+    if n.is_null() || (n as usize) % std::mem::align_of::<x::xmlNode>() != 0 || (*n).type_ != x::XML_ELEMENT_NODE {
+        return false;
+    }
+    !(*n).name.is_null() && CStr::from_ptr((*n).name as *const c_char).to_bytes() == name.as_bytes()
+}
+
+/// The flat node list `_convert._flatten` builds from an lxml tree, read directly from the
+/// libxml2 nodes of that tree (lxml's own libxml2: the node structures are only read).
+///
+/// `whole_doc`: flatten the document root element containing `target` (else `target` itself,
+/// with its tail). Returns the nodes and the index of `target`, or None when the tree holds
+/// something the Python walk would represent differently (attribute values that are not a
+/// single text node, XInclude markers, invalid UTF-8, a target outside the root element):
+/// the caller then uses the Python walk.
+///
+/// # Safety
+/// `target` is the live xmlNode of an lxml element; the GIL is held (no concurrent changes).
+pub unsafe fn flatten_foreign(target: *const c_void, whole_doc: bool) -> Option<(Vec<FlatNode>, usize)> {
+    let target = target as *const x::xmlNode;
+    unsafe fn s(p: *const u8) -> Option<String> {
+        if p.is_null() {
+            return Some(String::new());
+        }
+        CStr::from_ptr(p as *const c_char).to_str().ok().map(|v| v.to_string())
+    }
+    unsafe fn qname(name: *const u8, ns: *mut x::xmlNs) -> Option<String> {
+        let local = s(name)?;
+        if !ns.is_null() && !(*ns).href.is_null() {
+            return Some(format!("{{{}}}{}", s((*ns).href)?, local));
+        }
+        Some(local)
+    }
+    if target.is_null() || (*target).type_ != x::XML_ELEMENT_NODE {
+        return None;
+    }
+    let root: *const x::xmlNode = if whole_doc {
+        let doc = (*target).doc;
+        if doc.is_null() {
+            return None;
+        }
+        // xmlDocGetRootElement
+        let mut c = (*doc).children as *const x::xmlNode;
+        while !c.is_null() && (*c).type_ != x::XML_ELEMENT_NODE {
+            c = (*c).next;
+        }
+        // the target must be inside it
+        let mut a = target;
+        while !a.is_null() && a != c {
+            a = (*a).parent;
+        }
+        if c.is_null() || a.is_null() {
+            return None;
+        }
+        c
+    } else {
+        target
+    };
+    let mut out: Vec<FlatNode> = Vec::new();
+    let mut found: Option<usize> = None;
+    let mut stack: Vec<(*const x::xmlNode, isize)> = vec![(root, -1)];
+    while let Some((n, parent)) = stack.pop() {
+        let idx = out.len();
+        match (*n).type_ {
+            x::XML_ELEMENT_NODE => {
+                if n == target {
+                    found = Some(idx);
+                }
+                let mut attrs = Vec::new();
+                let mut a = (*n).properties;
+                while !a.is_null() {
+                    if (*a).type_ != x::XML_ATTRIBUTE_NODE {
+                        return None;
+                    }
+                    let value = {
+                        let c = (*a).children;
+                        if c.is_null() {
+                            String::new()
+                        } else if (*c).next.is_null() && (*c).type_ == x::XML_TEXT_NODE {
+                            s((*c).content)?
+                        } else {
+                            return None;
+                        }
+                    };
+                    attrs.push((qname((*a).name, (*a).ns)?, value));
+                    a = (*a).next;
+                }
+                out.push(FlatNode { kind: FlatKind::Element, parent, name: qname((*n).name, (*n).ns)?, attrs, content: None });
+                // children in reverse onto the stack: popped in document order
+                let mut kids: Vec<*const x::xmlNode> = Vec::new();
+                let mut c = (*n).children as *const x::xmlNode;
+                while !c.is_null() {
+                    kids.push(c);
+                    c = (*c).next;
+                }
+                for c in kids.into_iter().rev() {
+                    stack.push((c, idx as isize));
+                }
+            }
+            x::XML_TEXT_NODE | x::XML_CDATA_SECTION_NODE => {
+                out.push(FlatNode { kind: FlatKind::Text, parent, name: String::new(), attrs: vec![], content: Some(s((*n).content)?) });
+            }
+            x::XML_COMMENT_NODE => {
+                out.push(FlatNode { kind: FlatKind::Comment, parent, name: String::new(), attrs: vec![], content: Some(s((*n).content)?) });
+            }
+            x::XML_PI_NODE => {
+                out.push(FlatNode { kind: FlatKind::Pi, parent, name: s((*n).name)?, attrs: vec![], content: Some(s((*n).content)?) });
+            }
+            x::XML_ENTITY_REF_NODE => {
+                out.push(FlatNode { kind: FlatKind::Entity, parent, name: s((*n).name)?, attrs: vec![], content: None });
+            }
+            _ => return None,
+        }
+    }
+    // root.tail: the text siblings following the root (lxml _collectText, XInclude markers skipped)
+    let mut c = (*root).next as *const x::xmlNode;
+    let mut tail: Option<String> = None;
+    while !c.is_null() {
+        match (*c).type_ {
+            x::XML_TEXT_NODE | x::XML_CDATA_SECTION_NODE => {
+                tail.get_or_insert_with(String::new).push_str(&s((*c).content)?);
+            }
+            x::XML_XINCLUDE_START | x::XML_XINCLUDE_END => {}
+            _ => break,
+        }
+        c = (*c).next;
+    }
+    if let Some(t) = tail {
+        out.push(FlatNode { kind: FlatKind::Text, parent: -2, name: String::new(), attrs: vec![], content: Some(t) });
+    }
+    Some((out, found?))
 }
 
 /// link `node` as the last child of `parent` without merging adjacent text nodes

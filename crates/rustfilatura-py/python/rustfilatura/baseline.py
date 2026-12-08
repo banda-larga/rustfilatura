@@ -17,7 +17,7 @@ from lxml.etree import Element, SubElement, _Element  # noqa: F401
 from lxml.html import HtmlElement, fragment_fromstring  # noqa: F401
 
 from . import _rustfilatura as _native
-from ._convert import build_constants, flatten_doc, flatten_doc_objects, native_input, tree_from_native
+from ._convert import build_constants, flatten_doc, flatten_doc_objects, flatten_subtree, native_input, tree_from_native
 from .settings import BASIC_CLEAN_XPATH, DEDUPE_SCAN_CAP, MIN_DUPLICATE_LENGTH  # noqa: F401
 from .utils import HtmlInput, as_list, copy_clean_tree, load_html, remove_control_characters, trim  # noqa: F401
 from .xml import delete_element
@@ -95,12 +95,15 @@ def html2txt(content: Any, clean: bool = True) -> str:
 
 def block_text(element: HtmlElement) -> str:
     """text_content() alternative that preserves word boundaries at block tags (#896)."""
-    return _native.baseline_block_text(*flatten_doc(element))
+    # copy(element) and its text: the element alone is enough
+    return _native.baseline_block_text(*flatten_subtree(element))
 
 
 def _spaced_text(element: HtmlElement) -> str:
     "Collect the text, spacing block boundaries in place so adjacent runs don't stick (minified pages)."
-    flat, idx, objects = flatten_doc_objects(element)
+    # edits the element's own subtree (and its tail) only
+    flat, idx = flatten_subtree(element)
+    objects = list(element.iter())
     text, edits = _native.baseline_spaced_text(flat, idx)
     for i, new_text, new_tail in edits:
         objects[i].text = new_text

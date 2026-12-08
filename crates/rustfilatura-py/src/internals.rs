@@ -5,14 +5,14 @@
 //! that element (`_convert.flatten_doc`): absolute XPath expressions then see the same document
 //! as with lxml. Functions that only read the tree return plain values.
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 use rustfilatura::dom::{ArenaScope, Node};
 use rustfilatura::json::JsonValue;
 use rustfilatura::metadata::{self as md, MetaDoc, TitleVal};
 
-use crate::{convert_input, opt_str_to_py, py_to_string, str_to_py, to_py_err, OwnedInput};
+use crate::{convert_input, opt_str_to_py, py_to_string, str_to_py, to_py_err};
 
 /// Run `f` on element `idx` of a flattened document, inside an arena scope; `f` also gets the
 /// index of every node of the rebuilt document (to report nodes back by index).
@@ -22,15 +22,9 @@ pub(crate) fn on_tree_indexed<T>(
     idx: usize,
     f: impl FnOnce(Node, &std::collections::HashMap<Node, usize>) -> rustfilatura::errors::Result<T>,
 ) -> PyResult<T> {
-    let input = convert_input(flat)?;
-    let OwnedInput::Tree(nodes) = &input else {
-        return Err(PyTypeError::new_err("expected a flattened tree"));
-    };
     let _scope = ArenaScope::new();
-    let (_root, all) = rustfilatura::dom::build_html_tree_nodes(nodes).map_err(|e| to_py_err(py, e))?;
-    let node = *all.get(idx).ok_or_else(|| PyValueError::new_err("element index out of range"))?;
-    let index: std::collections::HashMap<Node, usize> = all.iter().enumerate().map(|(i, n)| (*n, i)).collect();
-    f(node, &index).map_err(|e| to_py_err(py, e))
+    let (node, all) = crate::build_tree_arg(flat, idx)?;
+    f(node, &index_of(&all)).map_err(|e| to_py_err(py, e))
 }
 
 /// Run `f` on element `idx` of a flattened document, inside an arena scope.
@@ -40,13 +34,8 @@ pub(crate) fn on_tree<T>(
     idx: usize,
     f: impl FnOnce(Node) -> rustfilatura::errors::Result<T>,
 ) -> PyResult<T> {
-    let input = convert_input(flat)?;
-    let OwnedInput::Tree(nodes) = &input else {
-        return Err(PyTypeError::new_err("expected a flattened tree"));
-    };
     let _scope = ArenaScope::new();
-    let (_root, all) = rustfilatura::dom::build_html_tree_nodes(nodes).map_err(|e| to_py_err(py, e))?;
-    let node = *all.get(idx).ok_or_else(|| PyValueError::new_err("element index out of range"))?;
+    let (node, _all) = crate::build_tree_arg(flat, idx)?;
     f(node).map_err(|e| to_py_err(py, e))
 }
 
@@ -476,7 +465,54 @@ fn metadata_constants(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     Ok(d)
 }
 
+/// Debugging aid: the flat node list of a tree argument (lxml trees read in place) as the Python
+/// walk describes it, and the element index (tools/internals_test.py compares both walks)
+#[pyfunction]
+#[pyo3(signature = (tree, idx=0))]
+#[allow(clippy::type_complexity)]
+fn _debug_tree_input(tree: &Bound<'_, PyAny>, idx: usize) -> PyResult<(Vec<(u8, isize, Option<String>, Option<Vec<(String, String)>>, Option<String>)>, usize)> {
+    use rustfilatura::dom::FlatKind;
+    let (nodes, i) = crate::tree_input(tree, idx)?;
+    let out = nodes
+        .into_iter()
+        .map(|n| {
+            let k = match n.kind {
+                FlatKind::Element => 0,
+                FlatKind::Text => 1,
+                FlatKind::Comment => 2,
+                FlatKind::Pi => 3,
+                FlatKind::Entity => 4,
+            };
+            let name = if matches!(n.kind, FlatKind::Element | FlatKind::Pi | FlatKind::Entity) { Some(n.name) } else { None };
+            let attrs = if k == 0 { Some(n.attrs) } else { None };
+            (k, n.parent, name, attrs, n.content)
+        })
+        .collect();
+    Ok((out, i))
+}
+
+/// Debugging aid: do the direct copy and the copy built from the flattened description give
+/// the same tree? (XML and empty-text marks of both, target included)
+#[pyfunction]
+fn _debug_copy_check(py: Python<'_>, element: &Bound<'_, PyAny>, whole: bool) -> PyResult<Option<bool>> {
+    let _scope = ArenaScope::new();
+    let tree = PyTuple::new(py, [str_to_py(py, "__lxml__")?.unbind(), element.clone().unbind(), whole.into_pyobject(py)?.to_owned().into_any().unbind()])?;
+    let Some(p) = crate::lxml_node_pub(py, element) else { return Ok(None) };
+    let Some((a, a_all)) = (unsafe { rustfilatura::dom::copy_foreign(p, whole) }).map_err(|e| to_py_err(py, e))? else { return Ok(None) };
+    let (nodes, idx) = crate::tree_input(tree.as_any(), 0)?;
+    let (_, b_all) = rustfilatura::dom::build_html_tree_nodes(&nodes).map_err(|e| to_py_err(py, e))?;
+    let b = b_all[idx];
+    let root = |all: &Vec<Node>| all[0];
+    let same = crate::tree_out(root(&a_all)) == crate::tree_out(root(&b_all))
+        && crate::tree_out(a) == crate::tree_out(b)
+        && a_all.len() == b_all.len()
+        && index_of(&a_all).len() == index_of(&b_all).len();
+    Ok(Some(same))
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(_debug_tree_input, m)?)?;
+    m.add_function(wrap_pyfunction!(_debug_copy_check, m)?)?;
     m.add_function(wrap_pyfunction!(metadata_normalize_tags, m)?)?;
     m.add_function(wrap_pyfunction!(metadata_invert_citation_name, m)?)?;
     m.add_function(wrap_pyfunction!(metadata_check_authors, m)?)?;
@@ -799,12 +835,8 @@ pub(crate) fn register_baseline(m: &Bound<'_, PyModule>) -> PyResult<()> {
 // --- syncing in-place changes back to lxml ----------------------------------------------------------
 
 /// A flattened document built in the current arena: (root, node of each flattened index)
-pub(crate) fn build_flat(py: Python<'_>, flat: &Bound<'_, PyAny>) -> PyResult<(Node, Vec<Node>)> {
-    let input = convert_input(flat)?;
-    let OwnedInput::Tree(nodes) = &input else {
-        return Err(PyTypeError::new_err("expected a flattened tree"));
-    };
-    rustfilatura::dom::build_html_tree_nodes(nodes).map_err(|e| to_py_err(py, e))
+pub(crate) fn build_flat(_py: Python<'_>, flat: &Bound<'_, PyAny>, idx: usize) -> PyResult<(Node, Vec<Node>)> {
+    crate::build_tree_arg(flat, idx)
 }
 
 /// (kind, parent entry, original index or -1, tag/target, attributes, text, tail)
@@ -838,8 +870,10 @@ pub(crate) fn sync_out(root: Node, index: &std::collections::HashMap<Node, usize
     out
 }
 
+/// Position of each element-like node (element, comment, PI, entity) among them, in document
+/// order: the index of the same node in `list(root.iter())` on the Python side.
 fn index_of(nodes: &[Node]) -> std::collections::HashMap<Node, usize> {
-    nodes.iter().enumerate().map(|(i, n)| (*n, i)).collect()
+    nodes.iter().filter(|n| !n.is_text_node()).enumerate().map(|(i, n)| (*n, i)).collect()
 }
 
 // --- core -------------------------------------------------------------------------------------------
@@ -877,9 +911,8 @@ fn core_extract_and_compare(
 ) -> PyResult<(crate::TreeOut, PyObject, Vec<SyncEntry>, Vec<SyncEntry>)> {
     let options = crate::opts_from(opts)?.build();
     let _scope = ArenaScope::new();
-    let (_, cnodes) = build_flat(py, cleaned_flat)?;
-    let (_, tnodes) = build_flat(py, flat)?;
-    let (c, t) = (cnodes[cleaned_idx], tnodes[idx]);
+    let (c, cnodes) = build_flat(py, cleaned_flat, cleaned_idx)?;
+    let (t, tnodes) = build_flat(py, flat, idx)?;
     let (body, text) = co::extract_and_compare(c, t, &options).map_err(|e| to_py_err(py, e))?;
     Ok((crate::tree_out(body), str_to_py(py, &text)?.unbind(), sync_out(c, &index_of(&cnodes)), sync_out(t, &index_of(&tnodes))))
 }
@@ -896,8 +929,7 @@ fn core_recall_retry(
 ) -> PyResult<(crate::TreeOut, PyObject, Vec<SyncEntry>)> {
     let options = crate::opts_from(opts)?.build();
     let _scope = ArenaScope::new();
-    let (_, nodes) = build_flat(py, flat)?;
-    let t = nodes[idx];
+    let (t, nodes) = build_flat(py, flat, idx)?;
     let (body, text) = co::recall_retry(t, &options, url.as_deref()).map_err(|e| to_py_err(py, e))?;
     Ok((crate::tree_out(body), str_to_py(py, &text)?.unbind(), sync_out(t, &index_of(&nodes))))
 }
@@ -915,8 +947,7 @@ fn core_trafilatura_sequence(
 ) -> PyResult<(crate::TreeOut, PyObject, crate::TreeOut, PyObject, Vec<SyncEntry>)> {
     let options = crate::opts_from(opts)?.build();
     let _scope = ArenaScope::new();
-    let (_, nodes) = build_flat(py, flat)?;
-    let t = nodes[idx];
+    let (t, nodes) = build_flat(py, flat, idx)?;
     let (body, text, cbody, ctext) = co::trafilatura_sequence(t, &options, url.as_deref()).map_err(|e| to_py_err(py, e))?;
     Ok((
         crate::tree_out(body),
@@ -989,10 +1020,7 @@ fn core_determine_returnstring(
     for t in [&body, &commentsbody] {
         built.push(match t {
             None => None,
-            Some((flat, idx)) => {
-                let (_, nodes) = build_flat(py, flat)?;
-                Some((nodes[*idx], nodes))
-            }
+            Some((flat, idx)) => Some(build_flat(py, flat, *idx)?),
         });
     }
     doc.body = built[0].as_ref().map(|(n, _)| *n);

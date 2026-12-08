@@ -3,7 +3,6 @@
 use crate::dom::{element, sub_element, Node, Tags};
 use crate::errors::Result;
 use crate::json::{self, JsonValue};
-use crate::lazy_re;
 use crate::pystr;
 use crate::settings::{DEDUPE_SCAN_CAP, MIN_DUPLICATE_LENGTH};
 use crate::utils::{copy_clean_tree, load_html, remove_control_characters, trim, HtmlInput};

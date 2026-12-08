@@ -120,7 +120,10 @@ Known differences:
   functions with trafilatura's signatures (and courlan's/htmldate's functions these modules import, backed by the
   native ports), and the constants (XPath lists, patterns, name sets) are built from the tables the native code uses.
   Functions that change a tree in place change the caller's lxml tree the same way (`tools/internals_test.py` compares
-  all of them with trafilatura, courlan and htmldate). Not provided: the urllib3 pool and connection classes and the
+  all of them with trafilatura, courlan and htmldate). lxml trees are copied to the native side straight from lxml's
+  libxml2 nodes (about 0.3 ms for a whole page): functions doing real work are 1.2-2.8x faster than trafilatura's
+  (`trafilatura_sequence`, `extract_author`, `extract_catstags`, `basic_cleaning`, `block_text`...), while lookups
+  that only read a few nodes (`extract_url`, `extract_language`, `examine_meta`) are slower than lxml's own finds. Not provided: the urllib3 pool and connection classes and the
   pycurl handles of `downloads` (`create_pool`, `_initiate_pool`, `_get_retry_strategy`, `_Safe*`, `_final_url`,
   `_send_pycurl_request`, ...), which the native HTTP client replaces.
 - The native pipeline does not call back into Python: monkeypatching a module function or constant (e.g.
