@@ -18,7 +18,7 @@ for flag in ("--save", "--expect"):
         i = args.index(flag)
         mode, ref_file = flag[2:], args[i + 1]
         del args[i:i + 2]
-paths = open(args[0]).read().splitlines()[: int(args[1]) if len(args) > 1 else None]
+paths = open(args[0], encoding="utf-8").read().splitlines()[: int(args[1]) if len(args) > 1 else None]
 
 
 def tostr(el):

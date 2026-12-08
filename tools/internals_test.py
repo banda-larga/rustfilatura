@@ -550,7 +550,7 @@ def test_courlan_htmldate(pages):
 
 def main():
     global _RESOURCES
-    pages = open(sys.argv[1]).read().splitlines()
+    pages = open(sys.argv[1], encoding="utf-8").read().splitlines()
     # trafilatura's tests/resources next to the pages (tests/cache/*.html, tests/eval/*.html)
     if pages:
         candidate = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(pages[0]))), "resources")

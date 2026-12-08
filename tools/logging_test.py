@@ -62,7 +62,7 @@ CALLS = [
 
 
 def main() -> None:
-    pages = open(sys.argv[1]).read().splitlines()[: int(sys.argv[2]) if len(sys.argv) > 2 else None]
+    pages = open(sys.argv[1], encoding="utf-8").read().splitlines()[: int(sys.argv[2]) if len(sys.argv) > 2 else None]
     level = getattr(logging, sys.argv[3]) if len(sys.argv) > 3 else logging.INFO
     raw = [open(p, "rb").read() for p in pages]
     diffs, total = 0, 0
