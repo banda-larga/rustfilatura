@@ -66,7 +66,8 @@ rustfilatura reproduces the current release (2.4.0) without needing trafilatura 
 | `extract()` loop, 1 thread | 12.5 s | 2.4 s |
 | `extract(output_format="json", with_metadata=True)` loop | 21.0 s | 5.2 s |
 | `extract_many()`, 10 threads | — | 0.35 s |
-| small page, per call | 275 µs | 47 µs |
+| `extract()` on lxml trees (300 pages, the tree given as input) | 3.36 s | 0.71 s |
+| small page, per call | 275 µs | 37 µs |
 | peak memory of the largest page (1.6 MB HTML) | +31 MB | +13 MB |
 | peak RSS, whole corpus, sequential (corpus itself: 192 MB) | 334 MB | 280 MB |
 | peak RSS, `extract_many()` with 10 threads | — | 495 MB (low-memory mode: 430 MB) |
@@ -94,6 +95,15 @@ python bench/run_benchmark.py --tests trafilatura/tests \
 | `feeds`, `sitemaps`, `spider` (`focused_crawler`), courlan's `UrlStore` | native |
 | `cli`, `cli_utils` | `rustfilatura` command, same options and output as `trafilatura` |
 | `xml`, `htmlprocessing`, `main_extractor`, … (low-level helpers on lxml trees) | trafilatura's Python modules, shipped as is |
+| internals of the native modules (`metadata.extract_title`, `core.trafilatura_sequence`, `feeds.find_links`, `SitemapObject`, `CrawlParameters`, constants such as `metadata.TITLE_XPATHS`, …) | native functions with trafilatura's signatures; constants built from the tables the native code uses |
+| courlan and htmldate functions those modules import (`check_url`, `extract_links`, `normalize_url`, `find_date`, …) | native ports (rustfilatura does not depend on courlan or htmldate) |
+
+The whole namespace of trafilatura's modules is there, internals included. Functions that change a tree in place
+change the caller's lxml tree the same way (surviving elements keep their identity). Trees passed to the native code
+are copied straight from lxml's libxml2 nodes (about 0.3 ms for a whole page): the internals doing real work are
+1.2–2.8× faster than trafilatura's (`trafilatura_sequence`, `extract_author`, `extract_catstags`, `basic_cleaning`,
+`block_text`, …), while lookups that only read a few nodes (`extract_url`, `extract_language`, `examine_meta`) are
+slower than lxml's own finds, since they still pay for the copy.
 
 ## Exactness
 
@@ -107,7 +117,14 @@ Everything below is compared with the Python libraries, output for output:
 - every regular expression the port compiles (5,338 patterns) against Python's `re`/`regex` on corpus snippets and
   case-variant strings, including Python's own IGNORECASE rules (e.g. `İ`/`ı`);
 - downloads against local HTTP/HTTPS servers (redirects, retries, chunked/compressed bodies, malformed responses,
-  cookies), feeds/sitemaps/crawls on a test site, and 28 CLI invocations.
+  cookies), feeds/sitemaps/crawls on a test site, and 28 CLI invocations;
+- the module internals (`tools/internals_test.py`, in CI): every helper and constant against trafilatura, courlan and
+  htmldate, including in-place tree changes and crawl-store contents (137,912 checks on 300 pages, 0 differences);
+- the HTML parser against lxml: every corpus page and a differential fuzz test on random byte documents
+  (`tools/parse_fuzz.py`, in CI);
+- trafilatura's own test suite run against rustfilatura: 1,915 of the 1,999 tests that pass on trafilatura 2.4.0
+  pass; the others replace module functions with mocks (fake network responses, patched internals) or check log
+  messages, which the native code does not see or emit (see below).
 
 The reference is trafilatura 2.4.0 running on CPython 3.12 with lxml 6.2.1 (libxml2 2.14.6), the setup the
 parity tests use. Python's Unicode tables and lxml's bundled libxml2 change between versions, which can change
@@ -115,25 +132,17 @@ trafilatura's own output; rustfilatura's behaviour is fixed to that reference.
 
 Known differences:
 
-- The whole namespace of trafilatura's modules is there, internals included: the helpers and constants of the
-  modules that run natively (`core`, `metadata`, `baseline`, `feeds`, `sitemaps`, `spider`, `downloads`) are native
-  functions with trafilatura's signatures (and courlan's/htmldate's functions these modules import, backed by the
-  native ports), and the constants (XPath lists, patterns, name sets) are built from the tables the native code uses.
-  Functions that change a tree in place change the caller's lxml tree the same way (`tools/internals_test.py` compares
-  all of them with trafilatura, courlan and htmldate). lxml trees are copied to the native side straight from lxml's
-  libxml2 nodes (about 0.3 ms for a whole page): functions doing real work are 1.2-2.8x faster than trafilatura's
-  (`trafilatura_sequence`, `extract_author`, `extract_catstags`, `basic_cleaning`, `block_text`...), while lookups
-  that only read a few nodes (`extract_url`, `extract_language`, `examine_meta`) are slower than lxml's own finds. Not provided: the urllib3 pool and connection classes and the
-  pycurl handles of `downloads` (`create_pool`, `_initiate_pool`, `_get_retry_strategy`, `_Safe*`, `_final_url`,
-  `_send_pycurl_request`, ...), which the native HTTP client replaces.
+- `downloads` does not provide the urllib3 pool and connection classes or the pycurl handles (`create_pool`,
+  `_initiate_pool`, `_get_retry_strategy`, `_Safe*`, `_final_url`, `_send_pycurl_request`, …): the native HTTP client
+  replaces them.
 - The native pipeline does not call back into Python: monkeypatching a module function or constant (e.g.
   `core.trafilatura_sequence`, `sitemaps.fetch_url`, `baseline.DEDUPE_SCAN_CAP`) does not change what `extract()` or
   the crawlers do. The settings trafilatura documents as user-modifiable are honored: config files and `Extractor`
   options, in-place changes to `settings.MANUALLY_CLEANED`, `MANUALLY_STRIPPED` and `CUT_EMPTY_ELEMS`, and a
   reassigned `deduplication.LRU_TEST`.
 - `UrlStore.urldict` is a read-only snapshot of the native store.
-- Log records of the native network code are not emitted through Python's `logging` (CLI stderr differs; stdout and
-  exit codes do not).
+- Log records of the native code (extraction, downloads, crawling) are not emitted through Python's `logging` (CLI
+  stderr differs; stdout and exit codes do not).
 - Optional trafilatura extras are treated as not installed (py3langid, brotli, zstd, pycurl, PySocks):
   results equal trafilatura's without them.
 - A pickled `UrlStore` uses its own format.
@@ -182,7 +191,8 @@ Output is identical in both modes.
   XPath engine for trafilatura's expressions, `pyre` (Python `re`/`regex` syntax and semantics on top of
   fancy-regex/regex), and the modules of trafilatura, htmldate, courlan and their dependencies.
 - `crates/rustfilatura-py`: pyo3 bindings and the Python package. The GIL is released during extraction; input
-  bytes/str are read in place; trees come back as lxml elements.
+  bytes/str are read in place, lxml trees are copied directly from their libxml2 nodes; trees come back as lxml
+  elements.
 
 Performance work: a bump-region allocator for libxml2 (see Memory modes) and a direct tree copier, mimalloc, DFA-only regex
 paths where captures are not needed; tag tests by interned-name pointer, with whole-tree scans skipped when the tag
