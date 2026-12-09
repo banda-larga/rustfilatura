@@ -2,6 +2,8 @@
 
 from typing import Any
 
+import itertools
+
 from lxml.etree import Comment, Element, ProcessingInstruction, _Element, fromstring as xml_fromstring
 from lxml.html import HtmlElement
 
@@ -163,12 +165,18 @@ def options_dict(options: Extractor) -> dict[str, Any]:
 _HTML_XML_PARSER = None
 
 
-def tree_from_native(payload: tuple[str, list[int]], html: bool = False) -> _Element:
-    """Rebuild a tree sent by the native layer: XML plus the positions (in iter() order) of
-    texts (2*i) and tails (2*i+1) that are empty strings rather than None. With html=True
-    the elements are lxml.html elements (as for trees parsed by load_html)."""
+def tree_from_native(payload: tuple, html: bool = False) -> _Element:
+    """Rebuild a tree sent by the native layer (see TreeOut in the extension): XML, the
+    positions (in iter() order) of texts (2*i) and tails (2*i+1) that are empty strings rather
+    than None, the kind of document the node belongs to and its place in it (-1: the document's
+    root, -2: detached from the document's tree, else its position in the root tree the XML
+    holds). With html=True the elements of XML documents are lxml.html elements."""
     global _HTML_XML_PARSER
-    xml, marks = payload
+    xml, marks = payload[0], payload[1]
+    kind, place = (payload[2], payload[3]) if len(payload) > 3 else (0, -1)
+    # UTF-8 bytes: the document's encoding is then UTF-8, as for etree.Element() (lxml records
+    # the internal encoding of a str, which libxml2 2.11 uses when serializing)
+    xml = xml.encode("utf-8", "surrogatepass")
     if html:
         if _HTML_XML_PARSER is None:
             from lxml import etree
@@ -180,6 +188,8 @@ def tree_from_native(payload: tuple[str, list[int]], html: bool = False) -> _Ele
         root = xml_fromstring(xml, _HTML_XML_PARSER)
     else:
         root = xml_fromstring(xml)
+    if kind:
+        root = _move_to_document(root, kind, detached=place == -2)
     if marks:
         nodes = list(root.iter())
         for mark in marks:
@@ -188,7 +198,47 @@ def tree_from_native(payload: tuple[str, list[int]], html: bool = False) -> _Ele
                 node.tail = ""
             else:
                 node.text = ""
+    if place >= 0:
+        return next(itertools.islice(root.iter(), place, None))
     return root
+
+
+def _html_document(kind: int, tag: str) -> Any:
+    """A root element in a new HTML document of the given kind (see TreeOut): 1 as made by
+    lxml.html.Element, 2 as parsed by the HTML parser, 3 as copied by deepcopy."""
+    from copy import deepcopy
+
+    from lxml import etree
+    from lxml import html as lxml_html
+
+    if kind == 1:
+        return lxml_html.Element(tag)
+    from .utils import get_html_parser
+
+    root = lxml_html.fromstring(b"<html></html>", parser=get_html_parser())
+    if kind == 3:
+        probe = etree.SubElement(root, "x")
+        root = deepcopy(probe)
+    root.tag = tag
+    return root
+
+
+def _move_to_document(root: Any, kind: int, detached: bool) -> Any:
+    "The tree moved into a document of the given kind, as its root or detached from it."
+    if detached:
+        from lxml import etree
+
+        holder = _html_document(kind, "html")
+        new = etree.SubElement(holder, root.tag)  # in the holder's document
+    else:
+        new = _html_document(kind, root.tag)
+    for key, value in root.attrib.items():
+        new.set(key, value)
+    new.text = root.text
+    new.extend(list(root))  # moved, not copied
+    if detached:
+        holder.remove(new)  # the element stays in the holder's document
+    return new
 
 
 def to_document(data: dict[str, Any]) -> Document:
@@ -226,16 +276,41 @@ def _root_element(name: str, html: bool) -> Any:
     return lxml_html.Element(name) if html else etree.Element(name)
 
 
-def tree_from_entries(entries: list, html: bool = True) -> Any:
+def _root_like(like: Any, name: str) -> Any:
+    """A new root element in a copy of `like`'s document, as deepcopy(like) makes it (same
+    encoding, XML version and DOCTYPE information): a childless element appended to `like` for
+    the time of the copy is copied instead of the whole tree."""
+    from copy import deepcopy
+
+    from lxml import etree
+
+    probe = etree.SubElement(like, "x")
+    try:
+        root = deepcopy(probe)
+    finally:
+        like.remove(probe)
+    root.tag = name
+    return root
+
+
+def tree_from_entries(entries: list, html: bool = True, like: Any = None) -> Any:
     """Build a new tree from native entries (as from sync_out): node by node, so HTML trees
     keep attributes such as xmlns as plain attributes (an XML round-trip would turn them into
-    namespace declarations)."""
+    namespace declarations). With `like`, the tree's document is a copy of like's, as for
+    deepcopy(like)."""
     from lxml import etree
 
     built: list = []
     for kind, parent, _orig, name, attrs, text, tail in entries:
         if kind == 0:
-            obj = _new_element(built[0] if built else None, name, html)
+            obj = None
+            if not built and like is not None:
+                try:
+                    obj = _root_like(like, name)
+                except ValueError:
+                    obj = None
+            if obj is None:
+                obj = _new_element(built[0] if built else None, name, html)
             for key, value in attrs:
                 obj.set(key, value)
             obj.text = text

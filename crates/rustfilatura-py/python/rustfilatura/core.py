@@ -94,10 +94,21 @@ def determine_returnstring(document: Document, options: Extractor) -> str:
             flat, idx, objs = flatten_doc_objects(tree)
             trees.append((flat, idx))
             objects.append(objs)
-    result, body_sync, comments_sync = _native.core_determine_returnstring(fields, trees[0], trees[1], options_dict(options))
+    result, body_sync, comments_sync, output = _native.core_determine_returnstring(
+        fields, trees[0], trees[1], options_dict(options)
+    )
     for objs, sync in ((objects[0], body_sync), (objects[1], comments_sync)):
         if objs is not None and sync is not None:
             apply_sync(objs, sync)
+    if output is not None:
+        # XML/TEI: the body and comments now belong to the output tree, as in trafilatura
+        entries, *positions = output
+        nodes = list(tree_from_entries(entries, html=False).iter())
+        for obj, pos in zip((document.body, document.commentsbody), positions):
+            if obj is not None and pos is not None:
+                placeholder = nodes[pos]
+                obj.tail = placeholder.tail
+                placeholder.getparent().replace(placeholder, obj)
     return result
 
 
@@ -109,7 +120,7 @@ def _forum_thread_page(tree: HtmlElement) -> bool:
 def _prepare_tree(tree: HtmlElement, options: Extractor, url: str | None) -> HtmlElement:
     "Clean and convert a copy of the raw tree."
     flat, idx = flatten_doc(tree)
-    return tree_from_entries(_native.core_prepare_tree(flat, idx, options_dict(options), url))
+    return tree_from_entries(_native.core_prepare_tree(flat, idx, options_dict(options), url), like=tree)
 
 
 def _extract_and_compare(cleaned_tree: HtmlElement, tree: HtmlElement, options: Extractor) -> tuple[_Element, str]:

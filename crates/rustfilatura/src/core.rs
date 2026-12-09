@@ -45,6 +45,13 @@ pub fn yaml_scalar(value: &str) -> String {
 
 /// determine_returnstring(document, options)
 pub fn determine_returnstring(document: &mut Document, options: &Extractor) -> Result<String> {
+    determine_returnstring_tree(document, options).map(|(s, _)| s)
+}
+
+/// determine_returnstring, with the XML/TEI output tree the document's body and comments were
+/// moved into (as in trafilatura, where they stay in it after the call)
+pub fn determine_returnstring_tree(document: &mut Document, options: &Extractor) -> Result<(String, Option<Node>)> {
+    let mut output_tree: Option<Node> = None;
     let returnstring = if options.format.contains("xml") {
         let body = document.body.unwrap();
         let mut it = body.iter(Tags::Elements);
@@ -53,7 +60,9 @@ pub fn determine_returnstring(document: &mut Document, options: &Extractor) -> R
                 delete_element(el, false)?;
             }
         }
-        control_xml_output(document, options)?
+        let (s, t) = crate::xmlout::control_xml_output_tree(document, options)?;
+        output_tree = Some(t);
+        s
     } else if options.format == "csv" {
         xmltocsv(document, options.formatting)?
     } else if options.format == "json" {
@@ -87,7 +96,7 @@ pub fn determine_returnstring(document: &mut Document, options: &Extractor) -> R
         }
         s
     };
-    Ok(normalize_unicode(&returnstring))
+    Ok((normalize_unicode(&returnstring), output_tree))
 }
 
 lazy_re!(

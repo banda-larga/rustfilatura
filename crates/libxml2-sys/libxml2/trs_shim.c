@@ -506,3 +506,30 @@ int trs_last_error(int *code, int *domain, int *level, int *line, int *col, cons
     *file = e->file;
     return 1;
 }
+
+/* rustfilatura: the kind of document of `node`, as Python rebuilds it (see _convert.py):
+ * 0 XML document, 1 HTML document with the default DTD (lxml.html.Element), 2 HTML document
+ * from the parser (no version), 3 HTML document copied by deepcopy (version "1.0") */
+int trs_doc_kind(xmlNodePtr node) {
+    xmlDocPtr doc;
+    xmlDtdPtr dtd;
+    if (node == NULL || (doc = node->doc) == NULL || doc->type != XML_HTML_DOCUMENT_NODE)
+        return 0;
+    dtd = doc->intSubset;
+    if (dtd != NULL && dtd->ExternalID != NULL &&
+        xmlStrEqual(dtd->ExternalID, BAD_CAST "-//W3C//DTD HTML 4.0 Transitional//EN"))
+        return 1;
+    return doc->version == NULL ? 2 : 3;
+}
+
+/* rustfilatura: the document's root element if `node` is in its tree, NULL if detached */
+xmlNodePtr trs_attached_root(xmlNodePtr node) {
+    xmlNodePtr n = node;
+    if (node == NULL || node->doc == NULL)
+        return NULL;
+    while (n->parent != NULL && n->parent->type == XML_ELEMENT_NODE)
+        n = n->parent;
+    if (n->parent == (xmlNodePtr) node->doc)
+        return n;
+    return NULL;
+}

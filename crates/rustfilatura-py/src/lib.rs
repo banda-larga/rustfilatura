@@ -687,10 +687,23 @@ struct DocOut {
 
 /// A tree for Python: XML plus the empty-string texts/tails XML cannot carry
 /// (see Node::empty_text_marks; rebuilt by _convert.tree_from_native)
-pub(crate) type TreeOut = (String, Vec<u32>);
+/// A tree for Python: (XML, empty text/tail marks, kind of document, place of the node).
+/// The kind is `Node::doc_kind`; the place is -1 when the node is its document's root, -2 when
+/// it is detached from its document's tree, else its position (in iter() order) in the
+/// document's root tree, which the XML then holds (lxml keeps an element's document and
+/// ancestors, which trafilatura's results show through getparent() and docinfo).
+pub(crate) type TreeOut = (String, Vec<u32>, u8, i64);
 
 pub(crate) fn tree_out(n: Node) -> TreeOut {
-    (n.tostring(Method::Xml, None, false, false), n.empty_text_marks())
+    let kind = n.doc_kind();
+    match n.attached_root() {
+        Some(root) if root == n => (n.tostring(Method::Xml, None, false, false), n.empty_text_marks(), kind, -1),
+        Some(root) => {
+            let pos = root.iter(rustfilatura::dom::Tags::Any).position(|m| m == n).map_or(-1, |p| p as i64);
+            (root.tostring(Method::Xml, None, false, false), root.empty_text_marks(), kind, pos)
+        }
+        None => (n.tostring(Method::Xml, None, false, false), n.empty_text_marks(), kind, -2),
+    }
 }
 
 fn tree_xml(n: &Option<Node>) -> Option<TreeOut> {
@@ -700,7 +713,9 @@ fn tree_xml(n: &Option<Node>) -> Option<TreeOut> {
 fn tree_to_py(py: Python<'_>, t: &Option<TreeOut>) -> PyResult<PyObject> {
     match t {
         None => Ok(py.None()),
-        Some((xml, marks)) => Ok((str_to_py(py, xml)?, marks.clone()).into_pyobject(py)?.into_any().unbind()),
+        Some((xml, marks, kind, place)) => {
+            Ok((str_to_py(py, xml)?, marks.clone(), *kind, *place).into_pyobject(py)?.into_any().unbind())
+        }
     }
 }
 

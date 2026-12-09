@@ -969,7 +969,7 @@ fn core_determine_returnstring(
     body: Option<(Bound<'_, PyAny>, usize)>,
     commentsbody: Option<(Bound<'_, PyAny>, usize)>,
     opts: &Bound<'_, PyDict>,
-) -> PyResult<(PyObject, Option<Vec<SyncEntry>>, Option<Vec<SyncEntry>>)> {
+) -> PyResult<(PyObject, Option<Vec<SyncEntry>>, Option<Vec<SyncEntry>>, Option<(Vec<SyncEntry>, Option<usize>, Option<usize>)>)> {
     let options = crate::opts_from(opts)?.build();
     let _scope = ArenaScope::new();
     let mut doc = rustfilatura::settings::Document::default();
@@ -1025,9 +1025,17 @@ fn core_determine_returnstring(
     }
     doc.body = built[0].as_ref().map(|(n, _)| *n);
     doc.commentsbody = built[1].as_ref().map(|(n, _)| *n);
-    let out = co::determine_returnstring(&mut doc, &options).map_err(|e| to_py_err(py, e))?;
+    let (out, output_tree) = co::determine_returnstring_tree(&mut doc, &options).map_err(|e| to_py_err(py, e))?;
     let syncs: Vec<Option<Vec<SyncEntry>>> = built.iter().map(|b| b.as_ref().map(|(n, nodes)| sync_out(*n, &index_of(nodes)))).collect();
-    Ok((str_to_py(py, &out)?.unbind(), syncs[0].clone(), syncs[1].clone()))
+    // the XML/TEI output tree, with the positions (in iter() order) of the body and comments
+    // moved into it: the caller's objects take their places, as in trafilatura
+    // (as node entries: the TEI root's xmlns is a plain attribute, as trafilatura sets it)
+    let output = output_tree.map(|t| {
+        let all: Vec<Node> = t.iter(rustfilatura::dom::Tags::Any).collect();
+        let pos = |n: Option<Node>| n.and_then(|n| all.iter().position(|m| *m == n));
+        (sync_out(t, &index_of(&[])), pos(doc.body), pos(doc.commentsbody))
+    });
+    Ok((str_to_py(py, &out)?.unbind(), syncs[0].clone(), syncs[1].clone(), output))
 }
 
 #[pyfunction]

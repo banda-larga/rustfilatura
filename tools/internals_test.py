@@ -28,6 +28,14 @@ FAILURES: list[str] = []
 CHECKS = 0
 
 
+def docinfo(el):
+    "Document properties of a tree, which lxml's serialization depends on (by libxml2 version)."
+    if el.getparent() is not None:
+        return None
+    di = el.getroottree().docinfo
+    return di.encoding, di.xml_version, di.doctype, di.standalone
+
+
 def same(a, b):
     if isinstance(a, XPath) and isinstance(b, XPath):
         return a.path == b.path
@@ -36,7 +44,7 @@ def same(a, b):
     if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
         return type(a) is type(b) and len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
     if isinstance(a, etree._Element) and isinstance(b, etree._Element):
-        return etree.tostring(a) == etree.tostring(b)
+        return etree.tostring(a) == etree.tostring(b) and docinfo(a) == docinfo(b)
     if type(a).__name__ == type(b).__name__ == "Document":
         keys = getattr(type(a), "__slots__", None) or list(vars(a))
         return all(same(getattr(a, k, None), getattr(b, k, None)) for k in keys)
@@ -60,6 +68,10 @@ def check(label, a, b):
             if sx != sy:
                 i = next((i for i, (c, d) in enumerate(zip(sx, sy)) if c != d), min(len(sx), len(sy)))
                 detail = f"\n   first difference at {i}:\n   trafilatura: {sx[max(0, i - 80):i + 120]!r}\n   rustfilatura: {sy[max(0, i - 80):i + 120]!r}"
+                break
+        for x, y in trees:
+            if docinfo(x) != docinfo(y):
+                detail += f"\n   docinfo: trafilatura={docinfo(x)} rustfilatura={docinfo(y)}"
                 break
         FAILURES.append(f"{label}: trafilatura={a!r:.200} rustfilatura={b!r:.200}{detail}")
 
@@ -576,7 +588,7 @@ def main():
             t(pages)
         except Exception:
             FAILURES.append(f"{t.__name__} crashed:\n{traceback.format_exc()}")
-    for f in FAILURES[:40]:
+    for f in FAILURES[: int(os.environ.get("SHOW_FAILURES", 40))]:
         print("FAIL", f)
     print(f"{CHECKS} checks, {len(FAILURES)} failures")
     sys.exit(1 if FAILURES else 0)

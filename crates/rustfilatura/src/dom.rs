@@ -736,6 +736,18 @@ impl Node {
         unsafe { (*self.0).doc }
     }
 
+    /// Kind of document, as the Python layer rebuilds it: 0 XML, 1 HTML with the default DTD
+    /// (`html_element`), 2 parsed HTML, 3 deep copy of parsed HTML
+    pub fn doc_kind(self) -> u8 {
+        unsafe { x::trs_doc_kind(self.0) as u8 }
+    }
+
+    /// The document's root element if this node is in its tree (None if detached)
+    pub fn attached_root(self) -> Option<Node> {
+        let r = unsafe { x::trs_attached_root(self.0) };
+        (!r.is_null()).then_some(Node(r))
+    }
+
     fn doc_is_html(self) -> bool {
         unsafe {
             let d = (*self.0).doc;

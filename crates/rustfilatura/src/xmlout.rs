@@ -262,16 +262,23 @@ pub fn build_xml_output(docmeta: &Document) -> Result<Node> {
 
 /// control_xml_output(document, options)
 pub fn control_xml_output(document: &Document, options: &Extractor) -> Result<String> {
+    control_xml_output_tree(document, options).map(|(s, _)| s)
+}
+
+/// control_xml_output, with the output tree the document's body and comments were moved into
+/// (before its re-parsed copy is serialized)
+pub fn control_xml_output_tree(document: &Document, options: &Extractor) -> Result<(String, Node)> {
     strip_double_tags(document.body.unwrap())?;
     remove_empty_elements(document.body.unwrap())?;
     let output_tree = if options.format == "xml" { build_xml_output(document)? } else { build_tei_output(document)? };
     let output_tree = sanitize_tree(output_tree)?;
+    let built = output_tree;
     let serialized = output_tree.tostring(Method::Xml, None, false, true);
     let output_tree = dom::parse_xml_document(serialized.as_bytes(), true)?;
     if options.format == "xmltei" && options.tei_validation {
         let _ = validate_tei(output_tree);
     }
-    Ok(pystr::strip(&output_tree.tostring(Method::Xml, None, true, true)).to_string())
+    Ok((pystr::strip(&output_tree.tostring(Method::Xml, None, true, true)).to_string(), built))
 }
 
 /// meta_items(docmeta)

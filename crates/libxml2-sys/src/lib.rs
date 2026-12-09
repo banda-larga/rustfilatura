@@ -185,6 +185,8 @@ extern "C" {
     pub fn trs_xpath_ctxt_set_node(ctxt: *mut xmlXPathContext, doc: *mut xmlDoc, node: *mut xmlNode);
     pub fn trs_xpath_ctxt_user_data(ctxt: *mut xmlXPathContext) -> *mut c_void;
     pub fn trs_xpath_ctxt_set_user_data(ctxt: *mut xmlXPathContext, data: *mut c_void);
+    pub fn trs_doc_kind(node: *mut xmlNode) -> c_int;
+    pub fn trs_attached_root(node: *mut xmlNode) -> *mut xmlNode;
     pub fn trs_last_error(
         code: *mut c_int,
         domain: *mut c_int,

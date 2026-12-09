@@ -356,3 +356,14 @@ Test corpora: `ref/trafilatura/tests/cache` (117 html), `ref/trafilatura/tests/e
   differently there (fuzz: 5,763/6,000 trees differ). CI job `reference-outputs` saves lxml's trees and
   trafilatura's API results on Linux (`parse_fuzz.py --save`, `pyapi_test.py --save`); the Windows job compares
   with them (`--expect`).
+
+### 2026-12-09 trees handed to Python keep their document
+- Windows CI found it: lxml 6.2.1's Windows wheels bundle libxml2 2.11.9, whose serializer depends on document
+  properties (encoding, type). Trees passed to Python now match trafilatura's in `docinfo` and ancestry too:
+  - native XML is parsed from UTF-8 bytes (an lxml str parse records UTF-16LE/UCS-4/Latin-1 as the encoding);
+  - TreeOut carries the document kind (`trs_doc_kind`: XML / lxml.html.Element / parsed HTML / deepcopy of parsed
+    HTML) and the node's place (root, detached, or position in its root's tree, which is then sent whole: e.g.
+    readability's div stays inside the summary's html/body, as in trafilatura);
+  - `_prepare_tree` builds its result in a copy of the input's document (as deepcopy);
+  - `determine_returnstring` (xml/xmltei) leaves the body and comments inside the output tree, as trafilatura.
+- `internals_test.py` compares docinfo of returned trees: 305,508 checks, 0 failures. Speed unchanged.
